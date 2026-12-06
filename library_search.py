@@ -141,11 +141,6 @@ def search_library(q: str = Query(..., min_length=1, max_length=200), kind: str 
                 source = f"Saved version: {entry.get('label') or entry['id']}"
                 transcript(video_id, filename, stored.get("transcript", []), source)
                 outline(video_id, filename, stored.get("chapters", []), source)
-            for path in sorted((SUMMARIES_DIR / "overviews" / video_id).glob("*.json")):
-                overview = read(path, dict)
-                if overview is not None:
-                    add(video_id, filename, "summary", "Video summary", overview.get("summary"),
-                        source="Saved video summary")
     except OSError as error:
         logger.exception("Could not search saved videos")
         raise HTTPException(500, f"Could not search saved videos: {error}") from error

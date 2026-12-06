@@ -18,13 +18,13 @@ class OutlineReviewTests(unittest.TestCase):
             {"start": 20.250, "duration": 5, "text": "We can continue our demonstration."},
         ]
         self.flag = {"start_id": 1, "last_id": 1, "opening_quote": "The connection is lost.",
-                     "reason": "Waiting for reconnection", "confidence": 9}
+                     "title": "Connection failure", "reason": "Waiting for reconnection", "confidence": 9}
 
     def review(self, flags):
         self.processor._complete = Mock(return_value=json.dumps({"flags": flags}))
         return asyncio.run(self.processor.review_disruptions(self.chapters, self.transcript, "groq", "test"))
 
-    def test_suggestions_split_at_evidence_and_never_skip_or_change_original_starts(self):
+    def test_suggestions_split_at_evidence_and_auto_skip_only_the_non_core_range(self):
         original = copy.deepcopy(self.chapters)
         result = self.review([self.flag])
         self.assertEqual(self.chapters, original)
@@ -33,9 +33,51 @@ class OutlineReviewTests(unittest.TestCase):
         self.assertEqual([part["timestamp"] for part in parts], ["00:00", "00:10.125", "00:20.250"])
         self.assertFalse(parts[0].get("flagged"))
         self.assertTrue(parts[1]["flagged"])
+        self.assertTrue(parts[1]["skipped"])
+        self.assertTrue(parts[1]["skipped_by_ai"])
+        self.assertEqual(parts[1]["title"], "Connection failure")
+        self.assertNotIn("user_edited", parts[1], "Automatic review is not a user edit")
         self.assertFalse(parts[2].get("flagged"))
-        self.assertTrue(all(not part.get("skipped") for part in parts))
         self.assertTrue(all(part["point"] == "Full explanation" for part in parts))
+
+    def test_prompt_uses_outline_context_and_preserves_relevant_instruction(self):
+        self.review([])
+        prompt = self.processor._complete.call_args.args[2]
+        self.assertIn("plainly unrelated conversation", prompt)
+        self.assertIn("Do NOT flag relevant Q&A", prompt)
+        self.assertIn('"title":"Short neutral title"', prompt)
+        self.assertIn('"chapter": "Demo"', prompt)
+        self.assertIn('"summary": "Keep this"', prompt)
+        self.assertIn('"point": "Full explanation"', prompt)
+
+    def test_edit_review_flags_only_high_confidence_transcript_supported_parts(self):
+        self.processor._complete = Mock(return_value=json.dumps({
+            "non_core": True, "confidence": 9, "quote": "The connection is lost.",
+            "title": "Connection failure", "reason": "The recording explicitly describes a failed connection.",
+        }))
+        result = asyncio.run(self.processor.review_outline_item(
+            self.chapters[0], self.chapters[0]["sections"][0], self.transcript, "groq", "test"))
+        self.assertEqual(result, {
+            "flagged": True,
+            "skipped": True,
+            "skipped_by_ai": True,
+            "title": "Connection failure",
+            "reason": "The recording explicitly describes a failed connection.",
+        })
+        self.processor._complete = Mock(return_value=json.dumps({
+            "non_core": True, "confidence": 7, "quote": "The connection is lost.",
+            "title": "Unrelated aside", "reason": "A weakly supported aside.",
+        }))
+        result = asyncio.run(self.processor.review_outline_item(
+            self.chapters[0], self.chapters[0]["sections"][0], self.transcript, "groq", "test"))
+        self.assertEqual(result, {"flagged": False, "skipped": False, "reason": ""})
+        self.processor._complete = Mock(return_value=json.dumps({
+            "non_core": True, "confidence": 9, "quote": "Invented", "title": "Unrelated",
+            "reason": "Unrelated.",
+        }))
+        with self.assertRaisesRegex(ValueError, "unsupported transcript evidence"):
+            asyncio.run(self.processor.review_outline_item(
+                self.chapters[0], self.chapters[0]["sections"][0], self.transcript, "groq", "test"))
 
     def test_no_evidence_keeps_outline_identical(self):
         self.assertEqual(self.review([]), self.chapters)
@@ -100,8 +142,8 @@ class OutlineReviewTests(unittest.TestCase):
 
     def test_long_separated_range_uses_all_text_reduction_instead_of_truncation(self):
         processor = self.description_processor(['{"title":"Topic","summary":"Both ends covered."}'])
-        processor.generate_video_summary = AsyncMock(return_value={"summary": "Beginning and ending."})
+        processor.summarize_transcript = AsyncMock(return_value={"summary": "Beginning and ending."})
         transcript = [{"start": 0, "text": "Beginning " + "details " * 2000}, {"start": 100, "text": "Ending"}]
         asyncio.run(processor.summarize_outline_part(transcript, "en"))
-        processor.generate_video_summary.assert_awaited_once_with(transcript, transcript_language="en")
+        processor.summarize_transcript.assert_awaited_once_with(transcript, transcript_language="en")
         self.assertIn("Beginning and ending.", processor._complete.call_args.args[2])

@@ -22,7 +22,7 @@ function element(tag) {
     {timestamp: '00:40', title: 'Next'}];
     const state = {currentVideoId: 'vid', videoChapters: chapters, currentTranscript: [
         {start: 0, duration: 50, text: 'Demo'}]};
-    let form, payload, saved, savedOptions, dispatched, fail = false;
+    let form, payload, saved, savedOptions, dispatched, fail = false, reviewRequests = 0;
     let selections = [], confirmation;
     const batchButtons = {mergeSelectedSectionsBtn: element('button'), deleteSelectedSectionsBtn: element('button')};
     const errors = [], notifications = [];
@@ -45,6 +45,13 @@ function element(tag) {
         updateChapters: (content, options) => { saved = content; savedOptions = options; },
         fetch: async (url, options) => {
             if (!options) return {ok: true, json: async () => ({content: chapters, revision: 'saved', duration: 60})};
+            if (url.endsWith('/review')) {
+                reviewRequests += 1;
+                return {ok: true, json: async () => ({
+                    flagged: true, skipped: true, skipped_by_ai: true,
+                    title: 'Unrelated aside', reason: 'Off-topic',
+                })};
+            }
             payload = JSON.parse(options.body);
             return {ok: !fail, json: async () => fail ? {detail: 'End crosses next chapter'}
                 : {content: chapters, revision: 'next'}};
@@ -55,6 +62,7 @@ function element(tag) {
     vm.runInContext(source, context);
     context.initOutlineEditor();
     const open = detail => listeners.outlineEditRequested({detail: {...detail, anchor}});
+    const settle = () => new Promise(resolve => setImmediate(resolve));
     const descendants = node => [node, ...(node.children || []).flatMap(descendants)];
     const field = name => descendants(form)
         .find(child => child.attributes?.['aria-label'] === name);
@@ -63,6 +71,7 @@ function element(tag) {
         [{action: 'update', chapter: 0}, 'Delete chapter'],
     ]) {
         await open(request);
+        await settle();
         const remove = field(label);
         assert(remove, 'Delete control has a descriptive accessible label');
         assert.equal(remove.className, 'btn btn-secondary btn-icon delete-action');
@@ -74,6 +83,11 @@ function element(tag) {
         assert.equal(Boolean(review.open), false, 'Review reason starts collapsed');
         assert.equal(review.children[0].textContent, 'Review reason');
         assert.equal(field('Review reason').maxLength, 1000);
+        assert(reviewRequests > 0, 'Opening an existing row runs its AI review');
+        assert.equal(field('Review reason').value, 'Off-topic', 'AI review suggests a reason in the edit form');
+        assert.equal(field('Title').value, 'Unrelated aside', 'AI review suggests a title in the edit form');
+        assert(descendants(form).some(child => child.tag === 'input'
+            && child.type === 'checkbox' && child.checked), 'AI review suggests a grey flag in the edit form');
         for (const [name, value, expected] of [['Start', 4.125, '00:04.125'],
             ['End', 16.875, '00:16.875'], ['Start', 3600, '1:00:00.000'],
             ['End', 3723.125, '1:02:03.125']]) {
@@ -135,9 +149,11 @@ function element(tag) {
     assert.equal(Boolean(summary.open), false, 'Section summaries are collapsed for quick editing');
     field('Section summary').value = 'My edited section summary';
     field('Review reason').value = 'Keep this optional note';
+    field('Review reason').listeners.input();
     assert.equal(field('Start').value, '00:00');
     assert.equal(field('End').value, '00:20');
     field('End').value = '00:12.345';
+    await settle();
     await form.listeners.submit({preventDefault() {}});
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(payload.item.end_timestamp, '00:12.345');
@@ -148,8 +164,10 @@ function element(tag) {
     assert.equal(savedOptions.preserveExpansion, true);
     assert.equal(state.outlineRowEditing, false);
     await open({action: 'update', chapter: 1});
+    await settle();
     assert.equal(field('End').value, '01:00.000', 'Last end uses verified media duration, including silent tail');
     await open({action: 'update', chapter: 0});
+    await settle();
     assert.equal(field('End').value, '00:40');
     fail = true;
     field('End').value = '00:45';

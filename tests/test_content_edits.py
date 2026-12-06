@@ -432,6 +432,35 @@ class ContentEditsTests(unittest.TestCase):
         self.processor.summarize_outline_part.assert_awaited_once_with(
             [{"text": "Chapter 1: Next\n"}, {"text": "Chapter 2: Last\n"}], "", combined=True)
 
+    def test_bulk_delete_removes_grey_chapter_labels_but_preserves_video_content(self):
+        original = self.batch_outline()
+        original[0].update(flagged=True, flag_reason="Clearly unrelated aside")
+        self.write(self.SUMMARIES_DIR / "vid.json", original)
+        transcript = json.loads((self.TRANSCRIPTS_DIR / "vid_whisper.json").read_text())
+        saved = self.section_action("delete", [{"chapter_index": 0}])["content"]
+        self.assertEqual([chapter["title"] for chapter in saved], ["Next"])
+        self.assertEqual(json.loads((self.TRANSCRIPTS_DIR / "vid_whisper.json").read_text()), transcript)
+        self.section_action("delete", [{"chapter_index": 0}], status=400)
+
+    def test_edit_row_ai_review_returns_suggestion_without_saving_it(self):
+        self.processor._refresh_clients = mock.Mock()
+        self.processor._provider_chain = mock.Mock(return_value=[("groq", "test")])
+        self.processor.review_outline_item = mock.AsyncMock(return_value={
+            "flagged": True, "skipped": True, "skipped_by_ai": True,
+            "title": "Unrelated aside", "reason": "Clearly unrelated aside"})
+        revision = self.get("chapters")["revision"]
+        response = self.client.post("/outline_item/vid/review", json={
+            "language": "", "transcript_language": "", "source": "whisper", "version_id": "",
+            "revision": revision, "chapter": 0, "section": 0,
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {
+            "flagged": True, "skipped": True, "skipped_by_ai": True,
+            "title": "Unrelated aside", "reason": "Clearly unrelated aside",
+        })
+        self.processor.review_outline_item.assert_awaited_once()
+        self.assertEqual(self.get("chapters")["content"], self.chapters)
+
     def test_batch_delete_nonadjacent_sections_is_label_only_and_preserves_remaining_rows(self):
         self.batch_outline()
         saved = self.section_action("delete", [

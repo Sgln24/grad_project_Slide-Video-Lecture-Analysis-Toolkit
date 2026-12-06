@@ -225,6 +225,15 @@ body .chapter-edit-controls .chapter-summary-edit[open] { flex-basis: 100%; }
 .outline-insert:hover, .outline-insert:focus-visible { opacity: 1; color: var(--brand); background: var(--brand-soft); }
 .chapter-item > .outline-insert { flex: 0 0 20px; width: 20px; }
 .outline-pencil { flex: 0 0 auto; padding: 2px 5px; font-size: 11px; }
+.ai-skipped-badge {
+    flex: 0 0 auto;
+    padding: 2px 5px;
+    border: 1px solid var(--text-3);
+    border-radius: 999px;
+    color: var(--text-2);
+    font-size: 10px;
+    line-height: 1.3;
+}
 body .outline-muted, body .outline-muted.active {
     color: var(--text-2);
     background: var(--surface-2);
@@ -279,8 +288,7 @@ body:has(#clipMergeStatus > .progress-elapsed.is-running) #startClipMergeBtn {
     gap: 8px;
     flex-wrap: wrap;
 }
-.speaker-timeline-help,
-.video-summary-status {
+.speaker-timeline-help {
     margin: 4px 0 8px;
     font-size: 12px;
     color: var(--text-2);
@@ -348,136 +356,6 @@ body:has(#clipMergeStatus > .progress-elapsed.is-running) #startClipMergeBtn {
     background: var(--text-1);
     pointer-events: none;
 }
-.video-summary-panel {
-    flex-shrink: 0;
-    padding: 0 6px;
-    margin: 0;
-    border: 0;
-    border-bottom: 1px solid var(--border);
-    background: var(--surface-1);
-}
-.video-summary-panel[hidden],
-.video-summary-status[hidden] { display: none; }
-.video-summary-panel > summary {
-    width: fit-content;
-    min-height: 28px;
-    padding: 4px 2px;
-    cursor: pointer;
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--text-2);
-}
-.video-summary-panel > summary:focus-visible {
-    outline: 2px solid var(--brand);
-    outline-offset: -2px;
-}
-.video-summary-controls { justify-content: flex-start; }
-.video-summary-controls p {
-    flex: 1 1 220px;
-    margin: 0;
-    color: var(--text-2);
-}
-.video-summary-status { margin: 4px 8px; }
-#videoSummaryText {
-    margin: 8px 0;
-    max-height: clamp(100px, 22dvh, 180px);
-    overflow-y: auto;
-    white-space: normal;
-    overflow-wrap: anywhere;
-}
-#videoSummaryText:empty { display: none; }
-.video-summary-actions {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin: 8px 0;
-}
-.video-summary-video-help {
-    display: block;
-    margin: 4px 0 8px;
-    color: var(--text-2);
-}
-.video-summary-panel video {
-    display: block;
-    width: min(100%, 720px);
-    max-height: 405px;
-    margin: 8px 0;
-    background: #000;
-}
-.video-summary-panel video[hidden] { display: none; }
-.ai-summary-controls,
-.ai-summary-result {
-    margin: 12px 8px;
-    padding: 12px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--surface-1);
-}
-.ai-summary-controls h3,
-.ai-summary-result h3 {
-    margin: 0 0 8px;
-    font-size: 14px;
-}
-.ai-summary-controls > p,
-.ai-summary-slide p {
-    color: var(--text-2);
-}
-.ai-summary-consent {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    margin: 10px 0;
-    color: var(--text-2);
-    font-size: 12px;
-}
-.ai-summary-result video {
-    display: block;
-    width: min(100%, 960px);
-    max-height: 540px;
-    margin: 8px 0;
-    background: #000;
-}
-.ai-summary-result[hidden],
-.ai-summary-manifest[hidden] { display: none; }
-.ai-summary-manifest > summary {
-    width: fit-content;
-    padding: 6px 0;
-    cursor: pointer;
-    color: var(--text-2);
-}
-.ai-summary-slide-list {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
-    gap: 10px;
-    margin-top: 8px;
-}
-.ai-summary-slide {
-    min-width: 0;
-    padding: 8px;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background: var(--surface-2);
-}
-.ai-summary-slide-seek {
-    width: 100%;
-    padding: 5px 0;
-    border: 0;
-    background: transparent;
-    color: var(--text-1);
-    text-align: left;
-    cursor: pointer;
-}
-.ai-summary-slide img {
-    display: block;
-    width: 100%;
-    border-radius: 4px;
-}
-.ai-summary-slide p {
-    margin: 6px 0 0;
-    font-size: 12px;
-}
-
 @media (min-width: 900px) {
     .player-column:has(#speakerTimeline:not([hidden])) #videoPlayer {
         max-height: min(var(--video-height), max(150px, calc(100dvh - 470px)));
@@ -1839,7 +1717,6 @@ body :is(
 }
 
 body .btn:is([aria-busy="true"], :has(.fa-spinner.fa-spin), :has(> .progress-elapsed.is-running)),
-body:has(#videoSummaryStatus > .progress-elapsed.is-running) #generateVideoSummaryBtn,
 body:has(#transcriptContainer > .progress-elapsed.is-running) :is(#identifySpeakersBtn, #regenerateTranscriptAction):disabled,
 body:has(#translationProgressText) #translateTranscriptBtn:disabled,
 body:has(#captionPreviewStatus > .progress-elapsed.is-running) #refreshCaptionPreviewBtn,

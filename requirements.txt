@@ -10,8 +10,6 @@ python-multipart
 jinja2
 google-genai
 openai
-celery[redis]
-edge-tts
 python-docx
 # Required by application startup and PDF export routes.
 reportlab

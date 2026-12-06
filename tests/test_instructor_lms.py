@@ -250,7 +250,6 @@ class InstructorLmsTests(unittest.TestCase):
         self.assertEqual(student_lecture.json()["content"], {
             "transcript": [{"start": 0, "text": "Approved transcript"}],
             "chapters": [{"timestamp": "00:00", "title": "Welcome"}],
-            "summary": "Approved summary",
         })
 
     def test_private_course_share_link_and_public_enrollment(self):

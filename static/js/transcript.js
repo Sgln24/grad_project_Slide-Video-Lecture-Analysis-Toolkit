@@ -11,7 +11,8 @@ export function updateTranscriptReviewMarks() {
         const time = state.currentTranscript[index]?.start;
         const range = ranges.find(part => time >= part.start && time < part.end);
         row.classList.toggle('outline-muted', Boolean(range?.flagged || range?.skipped));
-        row.title = range?.skipped ? 'Skipped during playback'
+        row.title = range?.skippedByAi ? 'Automatically skipped during playback by AI'
+            : range?.skipped ? 'Skipped during playback'
             : range?.flagged ? `Review suggested: ${range.reason || 'Check this part'}` : '';
     });
 }

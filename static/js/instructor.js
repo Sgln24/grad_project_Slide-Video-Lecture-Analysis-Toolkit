@@ -577,17 +577,16 @@ async function reviewLecture(lectureId) {
                 ${lecture.approved_at ? '<span class="badge published">Instructor approved</span>' : '<span class="badge draft">Needs approval</span>'}</div>
                 ${lecture.video_id ? `<p><video controls preload="metadata" style="width:100%;max-height:350px;margin-top:15px;border-radius:9px;background:#101828" src="/api/lms/lectures/${lecture.id}/video"></video></p>` : ''}
                 <form id="reviewForm">
-                    <div class="field"><label>Summary</label><textarea name="summary" rows="4">${escapeHtml(draft.summary || '')}</textarea></div>
                     <div class="field"><label>Transcript segments (JSON; edit text and timestamps)</label><textarea class="content-editor" name="transcript">${escapeHtml(JSON.stringify(transcript, null, 2))}</textarea></div>
                     <div class="field"><label>Chapters (JSON)</label><textarea class="content-editor" name="chapters">${escapeHtml(JSON.stringify(chapters, null, 2))}</textarea></div>
-                    <div class="row"><button type="button" class="button" id="generateContent">✦ Generate chapters &amp; summary</button><button class="button primary">Save draft edits</button><button type="button" class="button" id="approveContent">Approve content</button><button type="button" class="button" data-return-course>Back to course</button></div>
+                    <div class="row"><button type="button" class="button" id="generateContent">✦ Generate chapters</button><button class="button primary">Save draft edits</button><button type="button" class="button" id="approveContent">Approve content</button><button type="button" class="button" data-return-course>Back to course</button></div>
                 </form></section>`;
         $('#reviewForm').onsubmit = async event => {
             event.preventDefault();
             const form = new FormData(event.currentTarget);
             try {
                 await api(`/lectures/${lectureId}/content`, { method: 'PUT', body: JSON.stringify({
-                    summary: form.get('summary'), transcript: JSON.parse(form.get('transcript')),
+                    transcript: JSON.parse(form.get('transcript')),
                     chapters: JSON.parse(form.get('chapters'))
                 }) });
                 message('Draft edits saved. Approve them before publishing.');
@@ -606,16 +605,13 @@ async function reviewLecture(lectureId) {
             button.disabled = true;
             button.textContent = 'Generating draft content…';
             try {
-                const result = await api(`/lectures/${lectureId}/generate-content`, { method: 'POST' });
-                message(result.summary_error
-                    ? `Chapters generated as a draft; summary generation failed: ${result.summary_error}`
-                    : 'Draft chapters and summary generated. Review and approve before publishing.',
-                result.summary_error ? 'error' : 'success');
+                await api(`/lectures/${lectureId}/generate-content`, { method: 'POST' });
+                message('Draft chapters generated. Review and approve before publishing.');
                 await reviewLecture(lectureId);
             } catch (error) {
                 message(error.message, 'error');
                 button.disabled = false;
-                button.textContent = '✦ Generate chapters & summary';
+                button.textContent = '✦ Generate chapters';
             }
         };
         $('[data-return-course]').onclick = () => openCourse(activeCourse);

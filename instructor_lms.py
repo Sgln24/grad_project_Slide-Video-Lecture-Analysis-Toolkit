@@ -1080,6 +1080,7 @@ def get_lecture(lecture_id: str, user=Depends(current_user)):
         content = json.loads(row["content_json"])
         if not content and row["video_id"]:
             content = _generated_content(row["video_id"])
+        content.pop("summary", None)
         result = dict(row)
         result["content"] = content
         result.pop("content_json", None)
@@ -1109,30 +1110,12 @@ async def generate_lecture_content(lecture_id: str, user=Depends(current_user)):
         chapters_result = chapters_response
     if not chapters_result.get("success"):
         raise HTTPException(502, chapters_result.get("error", "Could not generate lecture chapters."))
-    summary = ""
-    summary_error = None
-    try:
-        language = processor._detect_transcript_language(transcript) or ""
-        summary_result = await processor.generate_video_summary(transcript, transcript_language=language)
-        import video_summary
-        summary_path, _, _ = video_summary.summary_context(
-            row["video_id"], {"transcript": transcript, "transcript_language": language},
-        )
-        video_summary.save_summary(summary_path, summary_result)
-        summary = summary_result.get("summary", "")
-    except Exception as error:
-        logger.warning("Whole-lecture summary generation failed for %s (%s)",
-                       lecture_id, type(error).__name__)
-        summary_error = f"Summary generation failed ({type(error).__name__})."
-    content = {"transcript": transcript, "chapters": chapters_result.get("chapters", []), "summary": summary}
+    content = {"transcript": transcript, "chapters": chapters_result.get("chapters", [])}
     with _connect() as db:
         db.execute("UPDATE lectures SET content_json=?,approved_at=NULL,status='draft' WHERE id=?",
                    (json.dumps(content, ensure_ascii=False), lecture_id))
         _activity(db, row["course_id"], user["id"], f"Generated draft content for lecture “{row['title']}”.")
-    response = {"success": True, "chapters": len(content["chapters"]), "summary": bool(summary), "approved": False}
-    if summary_error:
-        response["summary_error"] = summary_error
-    return response
+    return {"success": True, "chapters": len(content["chapters"]), "approved": False}
 
 
 @router.put("/api/lms/lectures/{lecture_id}/content")
@@ -1140,7 +1123,6 @@ def save_lecture_content(lecture_id: str, data: dict, user=Depends(current_user)
     _instructor(user)
     transcript = data.get("transcript", [])
     chapters = data.get("chapters", [])
-    summary = data.get("summary", "")
     if not isinstance(transcript, list) or len(transcript) > 100000:
         raise HTTPException(400, "Transcript must be a list of segments.")
     if any(not isinstance(item, dict) or not isinstance(item.get("text"), str)
@@ -1150,9 +1132,7 @@ def save_lecture_content(lecture_id: str, data: dict, user=Depends(current_user)
         raise HTTPException(400, "Chapters must be a list.")
     if any(not isinstance(chapter, dict) for chapter in chapters):
         raise HTTPException(400, "Chapter entries must be objects.")
-    if not isinstance(summary, str) or len(summary) > 50000:
-        raise HTTPException(400, "Summary is too long.")
-    content = json.dumps({"transcript": transcript, "chapters": chapters, "summary": summary},
+    content = json.dumps({"transcript": transcript, "chapters": chapters},
                          ensure_ascii=False)
     with _connect() as db:
         row = _lecture(db, lecture_id, user)

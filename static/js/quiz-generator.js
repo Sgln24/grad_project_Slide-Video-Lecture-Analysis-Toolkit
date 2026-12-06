@@ -6,7 +6,7 @@ function selectedQuestionTypes() {
         .map(input => input.value);
 }
 
-function renderQuiz(quiz, container, videoSummary = '') {
+function renderQuiz(quiz, container) {
     const heading = document.createElement('h3');
     heading.textContent = `Saved quiz · ${quiz.questions.length} questions`;
     const metadata = document.createElement('p');
@@ -16,22 +16,8 @@ function renderQuiz(quiz, container, videoSummary = '') {
     carousel.className = 'quiz-generator-carousel';
     carousel.setAttribute('role', 'region');
     carousel.setAttribute('aria-roledescription', 'carousel');
-    carousel.setAttribute('aria-label', 'Quiz questions and video summary');
+    carousel.setAttribute('aria-label', 'Quiz questions');
     const slides = [];
-
-    if (videoSummary) {
-        const slide = document.createElement('article');
-        slide.className = 'quiz-generator-slide quiz-generator-summary-slide';
-        slide.setAttribute('role', 'group');
-        slide.setAttribute('aria-roledescription', 'slide');
-        slide.setAttribute('aria-label', 'Video summary');
-        const summaryHeading = document.createElement('h4');
-        summaryHeading.textContent = 'Video summary';
-        const summary = document.createElement('p');
-        summary.textContent = videoSummary;
-        slide.append(summaryHeading, summary);
-        slides.push(slide);
-    }
 
     quiz.questions.forEach((question, index) => {
         const item = document.createElement('article');
@@ -129,56 +115,11 @@ export function initQuizGenerator() {
 
     let activeVideoId = null;
     let loadGeneration = 0;
-    let summaryLoadGeneration = 0;
     let activeQuiz = null;
-    let activeSummary = '';
-    let activeSummaryKey = null;
 
     const selectedChapters = () => [...chapterOptions.querySelectorAll('.quiz-chapter-choice:checked')];
-    const summaryContext = () => ({
-        video_id: state.currentVideoId,
-        transcript: state.currentTranscript || [],
-        transcript_language: state.currentTranslationLanguage || '',
-    });
-    const summaryContextKey = context => JSON.stringify([
-        context.video_id,
-        context.transcript_language,
-        context.transcript.map(item => item?.text || ''),
-    ]);
     const renderActiveQuiz = () => {
-        if (activeQuiz) renderQuiz(activeQuiz, result, activeSummary);
-    };
-
-    const loadSavedSummary = async () => {
-        const context = summaryContext();
-        const key = summaryContextKey(context);
-        if (key === activeSummaryKey) return;
-        activeSummaryKey = key;
-        activeSummary = '';
-        renderActiveQuiz();
-        const generation = ++summaryLoadGeneration;
-        if (!context.video_id || !context.transcript.some(
-            item => typeof item?.text === 'string' && item.text.trim(),
-        )) return;
-        try {
-            const response = await fetch(
-                `/video_summary/${encodeURIComponent(context.video_id)}/load`,
-                {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(context),
-                },
-            );
-            const data = await response.json();
-            if (!response.ok) throw new Error(data.detail || `Could not load video summary (${response.status}).`);
-            if (generation !== summaryLoadGeneration || key !== summaryContextKey(summaryContext())) return;
-            activeSummary = data.exists ? String(data.summary || '') : '';
-            renderActiveQuiz();
-        } catch (error) {
-            if (generation === summaryLoadGeneration && key === summaryContextKey(summaryContext())) {
-                status.textContent = `Could not load the video summary: ${error.message}`;
-            }
-        }
+        if (activeQuiz) renderQuiz(activeQuiz, result);
     };
 
     const updateChapterSummary = () => {
@@ -252,9 +193,6 @@ export function initQuizGenerator() {
         const generation = ++loadGeneration;
         result.replaceChildren();
         activeQuiz = null;
-        activeSummary = '';
-        activeSummaryKey = null;
-        void loadSavedSummary();
         if (!videoId) {
             status.textContent = 'Load a video to generate and save its quiz.';
             return;
@@ -335,17 +273,7 @@ export function initQuizGenerator() {
         void loadSavedQuiz();
         updateAvailability();
     });
-    document.addEventListener('transcriptUpdated', () => {
-        void loadSavedSummary();
-        updateAvailability();
-    });
-    document.addEventListener('videoSummaryUpdated', event => {
-        if (event.detail?.videoId !== state.currentVideoId) return;
-        ++summaryLoadGeneration;
-        activeSummaryKey = summaryContextKey(summaryContext());
-        activeSummary = String(event.detail.summary || '');
-        renderActiveQuiz();
-    });
+    document.addEventListener('transcriptUpdated', updateAvailability);
     document.addEventListener('chaptersUpdated', updateChapters);
     document.addEventListener('slidesUpdated', updateAvailability);
     updateChapters();

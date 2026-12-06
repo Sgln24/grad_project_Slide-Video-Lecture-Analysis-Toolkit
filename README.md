@@ -51,6 +51,7 @@ These are the changes specifically described as fixes to the inherited project. 
 - Chapter titles have sequential display numbers without changing saved titles. The Chapters tab highlights the playing chapter and section and shows their names even when sections are collapsed. Turn this off with **Chapter options → Highlight current chapter and section during playback**; the preference is remembered in this browser.
 - The **+** between section rows offers **Add section** or **Start new chapter here**. Starting a chapter uses the following section's boundary and title by default and moves all remaining sections into the new chapter, up to the next existing chapter. Repeat to split a chapter into several chapters; timestamps and section content are preserved.
 - Grey, unassigned chapters and sections can have their ends adjusted directly without renaming or clearing review flags. Any remaining time stays covered by grey parts; normal boundary and video-duration validation still applies.
+- **Identify non-core parts** uses AI to mark clearly unrelated asides, dead time, and other high-confidence non-instructional ranges grey, with a reason. It uses the chapter outline for topic context; suggestions remain in the video and exports unless you explicitly choose to skip them.
 - Quick outline editing keeps chapter/section summaries collapsed by default. Expand **Section summary** to edit it; end-time explanations are hidden behind **?**.
 - More flexible slide analysis: configurable detection modes and detail, diagnostics, optional OCR, and slide-aware navigation.
 - More useful course exports: selectable grouping and formats, sentence-aware boundaries, persistent export jobs, progress reporting, and saved-export links.
@@ -866,32 +867,6 @@ is being created, click the **stop icon on the running Create video button**.
 This stops encoding and removes the unfinished output. The control also appears
 when returning to an active job after reloading. Completed copies are kept.
 
-**Whole-video summary:** In the Chapters tab, **Generate summary** creates one
-short paragraph covering the entire open transcript, in its language. Long
-transcripts are summarized in bounded parts and then synthesized, not truncated.
-The paragraph is saved separately from the chapter outline and restored when
-the same transcript is reopened, including after a server restart. Edited text
-and translations have separate summaries; changing speaker names does not
-invalidate a paragraph. The outline action is now called **Generate chapters**.
-Both actions use the model selected under Chapter options.
-The summary area is hidden until a summary exists. Saved summaries start as a
-single collapsed **Video summary** disclosure; an explicitly generated summary
-opens for reading. Generation progress and errors remain visible separately,
-without a permanent empty summary card above the chapters.
-
-**Narrated AI slides:** In Lecture tools → Summary, opt in to send the open
-transcript and chapter summaries to Groq (`openai/gpt-oss-120b` by default) and the
-generated narration text to Microsoft Edge TTS. Its AI voice uses a teacher-like,
-measured explanation with transitions instead of simply reading bullet points.
-The background worker renders
-1920×1080 slides, interleaves detected source slides, and returns a narrated MP4
-plus a clickable slide/timing manifest. Set `GROQ_API_KEY` in `.env`; Docker
-Compose starts the Redis broker and summary worker with the web app. Override
-the Groq chat model with `GROQ_LLM_MODEL` if needed. The older
-local captioned-video action remains available separately. The generation API
-returns `202` with a task/status URL; poll that URL for the completed MP4 path
-and interactive manifest.
-
 **Compact actions:** Primary generation/confirmation actions use the accent
 color; secondary actions and options share a neutral, compact button style.
 Dropdown actions use consistent full-width, left-aligned text rows rather than
@@ -1248,7 +1223,7 @@ are rejected before encoding; source files are never modified.
 These downloads do not alter the outline or create saved-upload projects.
 The chapter toolbar keeps **Generate chapters**, **Downloads** and **Chapter actions**
 visible. **Downloads** groups chapter exports and custom clips; selection-specific
-downloads and merging appear only in the selection bar. **Chapter actions** includes video-summary generation, editing,
+downloads and merging appear only in the selection bar. **Chapter actions** includes editing,
 enhancement, options and translation. Menus start collapsed; individual chapter
 and section rows retain their direct project and video-download icons.
 Downloaded exports append a date before the extension, for example

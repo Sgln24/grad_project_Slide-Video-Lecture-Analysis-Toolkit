@@ -9,6 +9,7 @@ export function initOutlineEditor() {
     let editor = null;
     let saving = false;
     let editingRow = null;
+    let editingRowMutedBeforeEdit = false;
     const context = () => ({
         videoId: state.currentVideoId,
         language: contentLanguage(state.currentVideoId, 'chapters', state.currentTranslationLanguage),
@@ -20,7 +21,9 @@ export function initOutlineEditor() {
     const close = () => {
         editor?.remove();
         editingRow?.classList.remove('is-inline-editing');
+        editingRow?.classList.toggle('outline-muted', editingRowMutedBeforeEdit);
         editingRow = null;
+        editingRowMutedBeforeEdit = false;
         editor = null;
         state.outlineRowEditing = false;
     };
@@ -78,6 +81,7 @@ export function initOutlineEditor() {
         form.className = 'outline-row-editor';
         for (const name of ['click', 'keydown']) form.addEventListener(name, event => event.stopPropagation());
         editingRow = request.anchor.closest('.chapter-item, .chapter-section');
+        editingRowMutedBeforeEdit = Boolean(editingRow?.classList.contains('outline-muted'));
         editingRow?.classList.add('is-inline-editing');
         form.setAttribute('aria-label', request.action.startsWith('add') ? 'Add outline item' : 'Edit outline item');
         const status = document.createElement('p');
@@ -210,6 +214,10 @@ export function initOutlineEditor() {
             const reason = field('Review reason', old?.flag_reason, true, review);
             reason.maxLength = 1000;
             const skipped = check('Skip during playback', old?.skipped);
+            const updateMuted = () => editingRow?.classList.toggle('outline-muted',
+                flagged.checked || skipped.checked || Boolean(chapter?.flagged || chapter?.skipped));
+            flagged.addEventListener('change', updateMuted);
+            skipped.addEventListener('change', updateMuted);
             const actions = document.createElement('div');
             actions.className = 'outline-editor-actions';
             const button = (label, type = 'button') => {
@@ -233,8 +241,60 @@ export function initOutlineEditor() {
             }
             form.append(actions, status);
             status.textContent = '';
+            let reviewing = false;
+            let reviewControlsEdited = false;
+            flagged.addEventListener('change', () => { reviewControlsEdited = true; });
+            reason.addEventListener('input', () => { reviewControlsEdited = true; });
+            title.addEventListener('input', () => { reviewControlsEdited = true; });
+            async function reviewExistingRow() {
+                if (!old || old.flagged || old.skipped || old.unassigned
+                        || chapter?.flagged || chapter?.skipped) return;
+                reviewing = true;
+                save.disabled = true;
+                form.setAttribute('aria-busy', 'true');
+                status.textContent = 'AI is checking this part for clearly unrelated or non-instructional content...';
+                try {
+                    const response = await fetch(`/outline_item/${encodeURIComponent(selected.videoId)}/review`, {
+                        method: 'POST', headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({...selected, revision: snapshot.revision,
+                            chapter: request.chapter, section: isChapter ? null : request.section,
+                            model: document.getElementById('summaryModel')?.value || null}),
+                    });
+                    const data = await response.json();
+                    if (!response.ok) throw new Error(data.detail || 'Could not review this part with AI.');
+                    if (editor !== form || JSON.stringify(selected) !== JSON.stringify(context())) return;
+                    if (reviewControlsEdited) {
+                        status.textContent = 'AI check finished; your review edits were kept.';
+                        return;
+                    }
+                    flagged.checked = Boolean(data.flagged);
+                    skipped.checked = Boolean(data.skipped);
+                    title.value = data.flagged && data.title ? data.title : old?.title || '';
+                    reason.value = data.flagged ? data.reason : '';
+                    updateMuted();
+                    status.className = data.flagged ? 'outline-ai-suggestion' : '';
+                    status.textContent = data.flagged
+                        ? `AI suggestion: grey-flagged and skipped during playback — ${data.reason}`
+                        : 'AI found no high-confidence non-core content. No flag was added.';
+                } catch (error) {
+                    if (editor === form) {
+                        status.className = 'outline-error';
+                        status.textContent = `${error.message} You can still edit the review fields manually.`;
+                    }
+                } finally {
+                    reviewing = false;
+                    if (editor === form) {
+                        save.disabled = false;
+                        form.setAttribute('aria-busy', 'false');
+                    }
+                }
+            }
             async function persist(action) {
                 if (saving) return;
+                if (reviewing) {
+                    status.textContent = 'Wait for the AI check to finish before saving.';
+                    return;
+                }
                 if (JSON.stringify(selected) !== JSON.stringify(context())) {
                     status.className = 'outline-error';
                     status.textContent = 'The selected video or transcript changed. Reopen this row.';
@@ -284,6 +344,7 @@ export function initOutlineEditor() {
                     void persist('delete');
                 }
             });
+            void reviewExistingRow();
             title.focus();
         } catch (error) {
             status.className = 'outline-error';
@@ -309,14 +370,18 @@ export function initOutlineEditor() {
                 .map(input => JSON.parse(input.dataset.clipSelection));
             const chapterRows = selections.filter(part => !Number.isInteger(part.section_index));
             const mergingChapters = action === 'merge' && selections.length > 1 && chapterRows.length === selections.length;
-            if (!selections.length || (chapterRows.length && !mergingChapters)) {
+            const deletingChapters = action === 'delete' && chapterRows.length === selections.length
+                && chapterRows.length > 0 && chapterRows.every(part => state.videoChapters?.[part.chapter_index]?.flagged);
+            if (!selections.length || (chapterRows.length && !mergingChapters && !deletingChapters)) {
                 showError(action === 'merge'
                     ? 'Select either adjacent sections or adjacent chapters to merge, not both.'
-                    : 'Select section rows only, not chapters.');
+                    : 'Select section rows or grey-flagged chapter rows only, not both.');
                 return;
             }
             const message = action === 'delete'
-                ? `Delete ${selections.length} selected section labels? Original footage is not deleted.`
+                ? deletingChapters
+                    ? `Remove ${selections.length} grey-flagged chapters and their outline labels? Original footage is not deleted.`
+                    : `Delete ${selections.length} selected section labels? Original footage is not deleted.`
                 : mergingChapters
                 ? 'Merge each adjacent group among the selected chapters? '
                     + 'All their sections are kept, in order, inside the earliest chapter. '
@@ -334,7 +399,8 @@ export function initOutlineEditor() {
             state.outlineRowEditing = true;
             buttons.forEach(button => { if (button) { button.disabled = true; button.setAttribute('aria-busy', 'true'); } });
             const finish = startProcessButton(document.getElementById(id),
-                action === 'merge' ? `Merging and summarizing ${mergingChapters ? 'chapters' : 'sections'}` : 'Deleting section labels');
+                action === 'merge' ? `Merging and summarizing ${mergingChapters ? 'chapters' : 'sections'}`
+                    : deletingChapters ? 'Removing grey-flagged chapters' : 'Deleting section labels');
             try {
                 const response = await fetch(`/editable_content/${encodeURIComponent(selected.videoId)}?`
                     + new URLSearchParams({...selected, kind: 'chapters'}));
@@ -353,7 +419,9 @@ export function initOutlineEditor() {
                     updateChapters(data.content, {preserveExpansion: true});
                 }
                 showNotification(action === 'merge'
-                    ? `Adjacent selected ${mergingChapters ? 'chapters' : 'sections'} merged.` : 'Section labels deleted.', 'success');
+                    ? `Adjacent selected ${mergingChapters ? 'chapters' : 'sections'} merged.`
+                    : deletingChapters ? 'Selected grey-flagged chapters removed. Original footage remains.'
+                        : 'Section labels deleted.', 'success');
             } catch (error) {
                 showError(error.message);
             } finally {

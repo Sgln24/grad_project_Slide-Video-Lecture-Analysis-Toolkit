@@ -430,6 +430,69 @@ async def save_outline_item(video_id: str, request: Request):
         return {"content": content, "revision": _revision(content), "version": version, "warnings": warnings}
 
 
+@router.post("/outline_item/{video_id}/review")
+async def review_outline_item(video_id: str, request: Request):
+    try:
+        data = await request.json()
+    except ValueError as error:
+        raise HTTPException(400, "Review settings must be valid JSON.") from error
+    if not isinstance(data, dict):
+        raise HTTPException(400, "Review settings must be an object.")
+    language = data.get("language", "")
+    selected = data.get("transcript_language", language)
+    source = data.get("source", "whisper")
+    version_id = data.get("version_id", "")
+    chapter_index, section_index = data.get("chapter"), data.get("section")
+    with _lock:
+        original, context = _snapshot(video_id, "chapters", language, source, version_id, selected)
+        if data.get("revision") != _revision(original):
+            raise HTTPException(409, "Chapters changed. Reopen this row before asking AI to review it.")
+        if type(chapter_index) is not int or not 0 <= chapter_index < len(original):
+            raise HTTPException(400, "Invalid chapter selection.")
+        chapter = original[chapter_index]
+        if section_index is None:
+            item = chapter
+            following = original[chapter_index + 1]["timestamp"] if chapter_index + 1 < len(original) else None
+        else:
+            sections = chapter.get("sections") or []
+            if type(section_index) is not int or not 0 <= section_index < len(sections):
+                raise HTTPException(400, "Invalid section selection.")
+            item = sections[section_index]
+            following = (sections[section_index + 1]["timestamp"]
+                         if section_index + 1 < len(sections)
+                         else original[chapter_index + 1]["timestamp"] if chapter_index + 1 < len(original) else None)
+        if item.get("flagged") or item.get("skipped") or (section_index is not None
+                                                           and (chapter.get("flagged") or chapter.get("skipped"))):
+            raise HTTPException(409, "This row already has a review decision.")
+        start = _seconds(item["timestamp"])
+        end = _seconds(following) if following else _transcript_duration(context[1])
+        transcript = [cue for cue in context[1] if start <= float(cue["start"]) < end]
+        if not transcript:
+            raise HTTPException(409, "No transcript text is available in this part for AI review.")
+        revision = _revision(original)
+        transcript_revision = _revision(context[1])
+    processor = getattr(request.app.state, "summary_processor", None)
+    if processor is None:
+        raise HTTPException(503, "AI outline review is unavailable.")
+    try:
+        processor._refresh_clients()
+        chain = processor._provider_chain(data.get("model"), prefer_groq=True)
+        if not chain:
+            raise HTTPException(503, processor._no_provider_message())
+        provider, model = chain[0]
+        assessment = await processor.review_outline_item(chapter, item, transcript, provider, model)
+        with _lock:
+            latest, latest_context = _snapshot(video_id, "chapters", language, source, version_id, selected)
+            if (_revision(latest) != revision or _revision(latest_context[1]) != transcript_revision):
+                raise HTTPException(409, "The outline or transcript changed during AI review. Reopen this row.")
+        return assessment
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.exception("Could not review outline row for %s", video_id)
+        raise HTTPException(502, f"Could not review this outline part: {error}") from error
+
+
 def outline_operations(chapters, operations):
     """Apply chronological grouping changes without dropping saved content or metadata."""
     result = copy.deepcopy(chapters)
@@ -573,6 +636,18 @@ def mutate_selected_sections(original, action, selections, merged_groups=None):
     if any(chapter_rows):
         if not all(chapter_rows):
             raise HTTPException(400, "Select either chapters or sections to merge, not both.")
+        if action == "delete":
+            indexes = [item.get("chapter_index") for item in selections]
+            if any(type(index) is not int or not 0 <= index < len(original) for index in indexes):
+                raise HTTPException(400, "A selected chapter no longer exists.")
+            if len(set(indexes)) != len(indexes):
+                raise HTTPException(400, "A chapter can only be selected once.")
+            if any(not original[index].get("flagged") for index in indexes):
+                raise HTTPException(400, "Only grey-flagged chapters can be removed in bulk.")
+            result = copy.deepcopy(original)
+            for index in sorted(indexes, reverse=True):
+                result.pop(index)
+            return _chapters(result, result)
         if action != "merge":
             raise HTTPException(400, "Select sections only, not chapter rows.")
         return _merge_selected_chapters(original, selections, merged_groups)

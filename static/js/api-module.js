@@ -858,7 +858,7 @@ async function startYoutubeWhisperPolling(videoId) {
         loadTranscript(transcript);
         elements.generateSummaryBtn.disabled = false;
         elements.exportChaptersBtn.disabled = false;
-        showNotification('Whisper transcript generation complete. Generate chapters and Generate summary are ready.', 'success');
+        showNotification('Whisper transcript generation complete. Generate chapters is ready.', 'success');
         transcriptReady(videoId);
     };
 
@@ -959,9 +959,7 @@ function resetVideoStates() {
     courseLectureTracker?.stop();
     courseLectureTracker = null;
     document.getElementById('courseLectureNotice').hidden = true;
-    document.getElementById('courseLectureSummaryPanel').hidden = true;
     document.getElementById('courseLectureTitle').textContent = '';
-    document.getElementById('courseLectureSummary').textContent = '';
     document.getElementById('coursePlaybackStatus').textContent = '';
     finishProcessButton(activeTranscriptAction?.button);
     finishProcessButton(elements.detectScenesBtn);
@@ -1536,8 +1534,6 @@ export async function openCourseLectureInWorkspace(lectureId) {
         loadTranscript(transcript);
         updateChapters(chapters);
         document.getElementById('courseLectureTitle').textContent = lecture.title;
-        document.getElementById('courseLectureSummary').textContent = content.summary || '';
-        document.getElementById('courseLectureSummaryPanel').hidden = !content.summary;
         document.getElementById('courseLectureNotice').hidden = false;
         document.getElementById('backToCourseBtn').onclick = () => {
             const referrer = new URL(document.referrer || window.location.href);

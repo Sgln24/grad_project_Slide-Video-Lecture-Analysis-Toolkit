@@ -109,26 +109,50 @@ function element() {
     assert.equal(ids.startVideoSplitBtn.disabled, false);
     assert.ok(remembered.has('lectureseek-video-split-job'));
 
-    const generationRequests = [];
+    const generationRequests = [], notices = [], statusUpdates = [];
     const button = element(), status = element();
     context.elements = {generateSummaryBtn: button, exportChaptersBtn: element()};
-    Object.assign(state, {currentVideoId: 'project', currentTranscript: [{start: 0, duration: 10, text: 'Source'}]});
-    context.showNotification = () => {};
+    const reviewedChapters = [{
+        timestamp: '00:00', title: 'Lecture',
+        sections: [{timestamp: '00:02.125', title: 'Connection failure',
+            flagged: true, skipped: true, skipped_by_ai: true}],
+    }];
+    Object.assign(state, {
+        currentVideoId: 'project', currentTranscript: [{start: 0, duration: 10, text: 'Source'}],
+        currentTranslationLanguage: 'en', currentTranscriptSource: 'uploaded',
+        currentTranscriptVersionId: 'version',
+    });
+    context.showNotification = message => notices.push(message);
     context.setContentLanguage = () => {};
     context.CustomEvent = function () {};
     context.fetch = async (url, options) => {
         generationRequests.push({url, body: JSON.parse(options.body)});
-        return {ok: true, text: async () => JSON.stringify({success: true, chapters: []})};
+        const result = url === '/generate_summary'
+            ? {success: true, chapters: [{timestamp: '00:00', title: 'Lecture', sections: []}]}
+            : {content: reviewedChapters};
+        return {ok: true, text: async () => JSON.stringify(result)};
     };
-    vm.runInContext(source('chapters.js') + '\nsetSummaryStatus = () => testStatus; updateChapters = () => {};', Object.assign(context, {testStatus: status}));
+    vm.runInContext(source('chapters.js')
+        + '\nsetSummaryStatus = (phase, message) => { testStatusUpdates.push({phase, message}); return testStatus; };'
+        + ' updateChapters = () => {};',
+    Object.assign(context, {testStatus: status, testStatusUpdates: statusUpdates}));
     ids.chapterCutPoints.value = '00:02.125; 00:06';
     await context.generateChapters();
     assert.deepEqual(generationRequests[0].body.cut_points, ['00:02.125', '00:06']);
     assert.equal(generationRequests[0].body.basis, 'timestamps');
     assert.equal(generationRequests[0].body.consider_slides, false);
+    assert.equal(generationRequests[1].url, '/chapter_tools/project');
+    assert.deepEqual(generationRequests[1].body, {
+        kind: 'chapters', operation: 'review', language: 'en', source: 'uploaded',
+        version_id: 'version', transcript_language: 'en', chapter_language: 'en', model: null,
+    });
+    assert.equal(state.videoChapters[0].sections[0].skipped_by_ai, true,
+        'The saved review result replaces generated chapters in the UI');
+    assert.match(notices.at(-1), /automatically skipped 1 high-confidence non-core part/);
+    assert.equal(statusUpdates.at(-1).phase, 'complete');
     ids.chapterCutPoints.value = 'bad';
     await context.generateChapters();
-    assert.equal(generationRequests.length, 1, 'Invalid cut points do not start generation');
+    assert.equal(generationRequests.length, 2, 'Invalid cut points do not start generation');
     assert.equal(state.summaryGenerationInProgress, false);
     console.log('PASS: uploaded/project ZIP splitting, validation, pinned source, cancellation, downloads and exact chapter requests');
 })().catch(error => { console.error(error); process.exitCode = 1; });

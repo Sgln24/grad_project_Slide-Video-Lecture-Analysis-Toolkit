@@ -92,9 +92,6 @@ const context = vm.createContext({
     fetch: async (url, options) => {
         requests.push({url, options});
         if (url === '/quiz/video') return {ok: true, json: async () => quiz};
-        if (url === '/video_summary/video/load') {
-            return {ok: true, json: async () => ({exists: true, summary: 'A short video summary.'})};
-        }
         throw new Error(`Unexpected request: ${url}`);
     },
 });
@@ -111,26 +108,20 @@ vm.runInContext(source, context);
     const carousel = result.children[2];
     const viewport = carousel.children[0];
     const controls = carousel.children[1];
-    assert.equal(viewport.children.length, 3, 'The summary and every question are carousel slides');
-    assert.equal(viewport.children[0].children[0].textContent, 'Video summary');
-    assert.equal(viewport.children[0].children[1].textContent, 'A short video summary.');
+    assert.equal(viewport.children.length, 2, 'The carousel contains quiz questions only');
     assert.equal(viewport.children[0].hidden, false);
     assert.equal(viewport.children[1].hidden, true);
     assert.equal(controls.children[0].disabled, true);
-    assert.equal(controls.children[1].textContent, '1 of 3');
-    assert.equal(requests[0].options.method, 'POST');
-    assert.deepEqual(JSON.parse(requests[0].options.body).transcript, state.currentTranscript);
+    assert.equal(controls.children[1].textContent, '1 of 2');
+    assert.equal(requests[0].url, '/quiz/video');
 
     controls.children[2].click();
     assert.equal(viewport.children[1].hidden, false, 'Next shows the first question');
     controls.children[2].click();
-    assert.equal(viewport.children[2].hidden, false, 'Next reaches the final question');
+    assert.equal(viewport.children[1].hidden, false, 'Next reaches the final question');
     assert.equal(controls.children[2].disabled, true, 'Next is disabled on the final slide');
     controls.children[0].click();
-    assert.equal(viewport.children[1].hidden, false, 'Previous returns to the preceding question');
+    assert.equal(viewport.children[0].hidden, false, 'Previous returns to the preceding question');
 
-    documentEvents.videoSummaryUpdated({detail: {videoId: 'video', summary: 'Updated summary.'}});
-    const updatedSlides = result.children[2].children[0].children;
-    assert.equal(updatedSlides[0].children[1].textContent, 'Updated summary.');
-    console.log('PASS: quiz carousel navigation and saved video summary slide');
+    console.log('PASS: quiz carousel navigation');
 })().catch(error => { console.error(error); process.exitCode = 1; });

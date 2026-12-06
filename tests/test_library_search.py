@@ -76,7 +76,7 @@ class LibrarySearchTests(unittest.TestCase):
         self.assertTrue(any(row["source"] == "DE translation" for row in rows))
         self.assertTrue(any(row["source"] == "DE outline" for row in rows))
         self.assertTrue(any(row["source"] == "Saved version: Earlier transcript" for row in rows))
-        self.assertTrue(any(row["source"] == "Saved video summary" and row["timestamp"] is None for row in rows))
+        self.assertFalse(any(row["snippet"] == "Gradient methods optimize the model." for row in rows))
         self.assertTrue(any(row["kind"] == "section" and row["timestamp"] == 12.125 for row in rows))
         self.assertTrue(any(row["kind"] == "summary" and row["timestamp"] == 10.125 for row in rows))
         self.assertTrue(all("path" not in row for row in rows))

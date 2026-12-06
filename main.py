@@ -69,11 +69,6 @@ from chapter_projects import router as chapter_projects_router, save_video_metad
 from library_search import router as library_search_router
 import content_edits
 from content_languages import localized_scenes, scene_title
-import video_summary
-import summary_video
-from celery_app import celery_app
-from services.slide_generator_service import summary_job_paths
-from tasks.summary_video_tasks import generate_ai_summary_task
 from content_history import router as content_history_router, ContentHistoryMiddleware
 from routers.quiz import router as quiz_router
 from routers.ai_slide_deck import router as ai_slide_deck_router
@@ -1404,185 +1399,6 @@ async def generate_summary(request: Request):
             summary_generation_tasks.pop(video_id, None)
 
 
-@app.post("/video_summary/{video_id}/load")
-async def load_video_summary(video_id: str, data: dict):
-    path, _, language = video_summary.summary_context(video_id, data)
-    result = video_summary.load_summary(path)
-    if result.get("exists"):
-        key = summary_video.cache_key(video_id, result["summary"], language)
-        output = summary_video.video_path(video_id, key)
-        if output.is_file():
-            result["video_url"] = f"/video_summary/{video_id}/download?key={key}"
-    return result
-
-
-@app.post("/video_summary/{video_id}/generate")
-async def generate_video_summary(video_id: str, data: dict):
-    path, transcript, language = video_summary.summary_context(video_id, data)
-    try:
-        result = await summary_processor.generate_video_summary(transcript, data.get("model"), language)
-        video_summary.save_summary(path, result)
-        return {"success": True, **result}
-    except Exception as error:
-        logging.exception("Whole-video summary failed for %s", video_id)
-        raise HTTPException(502, f"Could not generate the video summary: {error}") from error
-
-
-@app.post("/video_summary/{video_id}/render")
-async def render_video_summary(video_id: str, data: dict):
-    path, _, language = video_summary.summary_context(video_id, data)
-    saved = video_summary.load_summary(path)
-    if not saved.get("exists"):
-        raise HTTPException(400, "Generate a video summary before creating the short video.")
-    try:
-        output, duration = await asyncio.to_thread(
-            summary_video.render_video, video_id, saved["summary"], language,
-        )
-        return {
-            "success": True,
-            "duration_seconds": duration,
-            "video_url": f"/video_summary/{video_id}/download?key={output.stem}",
-        }
-    except ValueError as error:
-        raise HTTPException(400, str(error)) from error
-    except Exception as error:
-        logging.exception("Summary video rendering failed for %s", video_id)
-        raise HTTPException(502, f"Could not create the summary video: {error}") from error
-
-
-@app.get("/video_summary/{video_id}/download")
-async def download_video_summary(video_id: str, key: str):
-    try:
-        path = summary_video.video_path(video_id, key)
-    except ValueError as error:
-        raise HTTPException(404, "Summary video not found.") from error
-    if not path.is_file():
-        raise HTTPException(404, "Summary video not found.")
-    return FileResponse(
-        path, filename=f"lecture-summary-{video_id}.mp4", media_type="video/mp4",
-        headers={"Cache-Control": "no-store"},
-    )
-
-
-@app.post("/lectures/{video_id}/generate-ai-slides-summary", status_code=202)
-async def generate_ai_slides_summary(video_id: str, request: Request):
-    try:
-        data = await request.json()
-    except ValueError as error:
-        raise HTTPException(400, "Expected JSON request data.") from error
-    if not isinstance(data, dict):
-        raise HTTPException(400, "Expected summary options.")
-    if data.get("external_processing_consent") is not True:
-        raise HTTPException(
-            400,
-            "Consent is required before transcript text is sent to Groq and narration text to Edge TTS.",
-        )
-
-    _, transcript, language = video_summary.summary_context(video_id, data)
-    if len(transcript) > 20_000 or sum(len(item["text"]) for item in transcript) > 180_000:
-        raise HTTPException(400, "The transcript is too large for narrated slide generation.")
-    task_transcript = [
-        {
-            "text": item["text"],
-            "start": item.get("start") if isinstance(item.get("start"), (int, float)) else None,
-        }
-        for item in transcript
-        if item["text"].strip()
-    ]
-    raw_chapters = data.get("chapters", [])
-    if not isinstance(raw_chapters, list) or len(raw_chapters) > 200:
-        raise HTTPException(400, "Chapter summaries must be a list of at most 200 chapters.")
-    chapters = []
-    for chapter in raw_chapters:
-        if not isinstance(chapter, dict):
-            raise HTTPException(400, "Each chapter summary must be an object.")
-        title = chapter.get("title", "")
-        summary = chapter.get("summary", "")
-        if not isinstance(title, str) or not isinstance(summary, str):
-            raise HTTPException(400, "Chapter titles and summaries must be text.")
-        if title.strip() and summary.strip():
-            chapters.append({"title": title.strip(), "summary": summary.strip()})
-    if sum(len(chapter["title"]) + len(chapter["summary"]) for chapter in chapters) > 40_000:
-        raise HTTPException(400, "Chapter summaries are too large for narrated slide generation.")
-
-    task_id = uuid.uuid4().hex
-    try:
-        job_dir, output_path, manifest_path = summary_job_paths(video_id, task_id)
-    except ValueError as error:
-        raise HTTPException(400, str(error)) from error
-    job_dir.mkdir(parents=True, exist_ok=False)
-    (job_dir / "job.json").write_text(json.dumps({
-        "video_id": video_id,
-        "task_id": task_id,
-        "created_at": time.time(),
-    }), encoding="utf-8")
-    try:
-        generate_ai_summary_task.apply_async(
-            args=[video_id, task_transcript, chapters, language],
-            task_id=task_id,
-        )
-    except Exception as error:
-        logging.exception("Could not queue narrated summary for %s", video_id)
-        shutil.rmtree(job_dir)
-        raise HTTPException(503, f"Could not queue the narrated summary task: {error}") from error
-
-    status_url = f"/lectures/{video_id}/generate-ai-slides-summary/{task_id}"
-    return JSONResponse(status_code=202, content={
-        "success": True,
-        "task_id": task_id,
-        "state": "PENDING",
-        "status_url": status_url,
-        "video_url": f"/static/exports/summary-videos/{video_id}/{task_id}/summary.mp4",
-        "manifest_url": f"/static/exports/summary-videos/{video_id}/{task_id}/manifest.json",
-        "output_path": str(output_path),
-        "manifest_path": str(manifest_path),
-        "manifest": None,
-    })
-
-
-@app.get("/lectures/{video_id}/generate-ai-slides-summary/{task_id}")
-async def get_ai_slides_summary_status(video_id: str, task_id: str):
-    try:
-        job_dir, output_path, manifest_path = summary_job_paths(video_id, task_id)
-    except ValueError as error:
-        raise HTTPException(404, "Summary task not found.") from error
-    metadata_path = job_dir / "job.json"
-    if not metadata_path.is_file():
-        raise HTTPException(404, "Summary task not found.")
-    try:
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise HTTPException(500, "Could not read summary task metadata.") from error
-    if not isinstance(metadata, dict) or metadata.get("video_id") != video_id or metadata.get("task_id") != task_id:
-        raise HTTPException(404, "Summary task not found.")
-
-    task = celery_app.AsyncResult(task_id)
-    try:
-        task_state = task.state
-        task_info = task.info
-    except Exception as error:
-        logging.exception("Could not read narrated summary status for %s", task_id)
-        raise HTTPException(503, "Summary task status is temporarily unavailable.") from error
-    response = {
-        "task_id": task_id,
-        "state": task_state,
-        "output_path": str(output_path),
-        "manifest_path": str(manifest_path),
-        "video_url": f"/static/exports/summary-videos/{video_id}/{task_id}/summary.mp4",
-        "manifest_url": f"/static/exports/summary-videos/{video_id}/{task_id}/manifest.json",
-        "manifest": None,
-    }
-    if task_state == "SUCCESS":
-        if not isinstance(task_info, dict):
-            raise HTTPException(500, "Summary task completed without a result.")
-        response.update(task_info)
-    elif task_state == "FAILURE":
-        response["error"] = str(task_info)
-    elif task_state == "PROGRESS" and isinstance(task_info, dict):
-        response["progress"] = task_info
-    return response
-
-
 @app.get("/summary/{video_id}")
 async def get_summary(video_id: str, language: str = ""):
     return await summary_processor.get_summary(video_id, language)
@@ -1635,7 +1451,8 @@ async def chapter_tools(video_id: str, request: Request):
                 )
                 content = await summary_processor._verify_chapter_boundaries(content, context[1], provider, model)
                 content = await summary_processor._verify_section_boundaries(content, context[1], provider, model)
-            content = [{**chapter, "user_edited": True} for chapter in content]
+            if operation == "enhance":
+                content = [{**chapter, "user_edited": True} for chapter in content]
         else:
             content = copy.deepcopy(original)
             fields = []

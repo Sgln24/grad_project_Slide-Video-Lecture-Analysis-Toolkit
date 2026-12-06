@@ -10,6 +10,7 @@ export function outlineRanges(chapters, duration = Infinity) {
             end: part + 1 < sections.length ? seconds(sections[part + 1].timestamp) : end,
             flagged: Boolean(chapter.flagged || section.flagged),
             skipped: Boolean(chapter.skipped || section.skipped),
+            skippedByAi: Boolean(chapter.skipped_by_ai || section.skipped_by_ai),
             reason: section.flag_reason || chapter.flag_reason || '',
         }));
     });

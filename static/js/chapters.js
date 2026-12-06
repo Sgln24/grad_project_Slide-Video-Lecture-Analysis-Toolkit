@@ -90,6 +90,14 @@ function outlineControl(label, detail, insertion = false) {
     return button;
 }
 
+function aiSkippedBadge() {
+    const badge = document.createElement('span');
+    badge.className = 'ai-skipped-badge';
+    badge.textContent = 'AI skipped';
+    badge.title = 'Automatically skipped during playback by AI; edit the row to change this.';
+    return badge;
+}
+
 export function clearChapterMarkers() {
     chapterMarkerGeneration += 1;
     const progressContainer = elements.videoProgress;
@@ -495,17 +503,22 @@ export async function generateChapters() {
         stopElapsed = startElapsedTimer(status);
         showError('');
         const requestVideoId = state.currentVideoId;
-        summaryJobVideoId = requestVideoId;
         const requestLanguage = state.currentTranslationLanguage || '';
+        const requestTranscript = state.currentTranscript;
+        const requestSource = state.currentTranscriptSource === 'uploaded' ? 'uploaded'
+            : state.currentTranscriptSource === 'youtube' ? 'youtube' : 'whisper';
+        const requestVersionId = state.currentTranscriptVersionId || '';
+        const requestModel = elements.summaryModel?.value || null;
+        summaryJobVideoId = requestVideoId;
         const response = await fetch('/generate_summary', {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
             },
             body: JSON.stringify({
-                transcript: state.currentTranscript,
+                transcript: requestTranscript,
                 video_id: state.currentVideoId,
-                model: elements.summaryModel?.value || null,
+                model: requestModel,
                 transcript_language: requestLanguage,
                 structure: elements.chapterStructure?.value || 'sections',
                 detail: elements.chapterDetail?.value || 'balanced',
@@ -533,26 +546,68 @@ export async function generateChapters() {
         if (!data.success) {
             throw new Error(data.error);
         }
+        summaryJobVideoId = null;
+        let reviewedChapters = data.chapters;
+        let reviewError = null;
+        setSummaryStatus('generating', '<i class="fas fa-spinner fa-spin"></i> Checking for clearly non-core parts and applying playback skips...');
+        try {
+            const reviewResponse = await fetch(`/chapter_tools/${encodeURIComponent(requestVideoId)}`, {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({
+                    kind: 'chapters',
+                    operation: 'review',
+                    language: requestLanguage,
+                    source: requestSource,
+                    version_id: requestVersionId,
+                    transcript_language: requestLanguage,
+                    chapter_language: requestLanguage,
+                    model: requestModel,
+                }),
+            });
+            const reviewData = await readJsonResponse(reviewResponse, 'Automatic non-core review');
+            if (!Array.isArray(reviewData.content)) throw new Error('AI review returned no chapter content.');
+            reviewedChapters = reviewData.content;
+        } catch (error) {
+            reviewError = error;
+            console.error('Automatic non-core chapter review failed:', error);
+        }
         if (requestVideoId !== state.currentVideoId || requestLanguage !== (state.currentTranslationLanguage || '')) {
-            // The user switched video or transcript meanwhile; the chapters stay saved with their transcript.
-            setSummaryStatus('complete', '<i class="fas fa-info-circle"></i> Chapters were saved for the transcript that was open when you started.');
+            showNotification(`Chapters were saved for the video that was open when generation started${reviewError
+                ? ', but automatic AI review failed.' : ' and AI review is complete.'} Reload it to view the result.`,
+            reviewError ? 'error' : 'info');
             return;
         }
 
         // Store the chapters in state
         setContentLanguage(requestVideoId, 'chapters', null);
-        state.videoChapters = data.chapters;
+        state.videoChapters = reviewedChapters;
         if (state.summaryRetryTimer) {
             clearInterval(state.summaryRetryTimer);
             state.summaryRetryTimer = null;
         }
         elements.exportChaptersBtn.disabled = false;
         
-        updateChapters(data.chapters);
+        updateChapters(reviewedChapters);
         if (data.notice) {
             showNotification(data.notice, 'info');
         }
-        setSummaryStatus('complete', '<i class="fas fa-check-circle"></i> Chapters ready.');
+        const aiSkippedCount = reviewedChapters.reduce((count, chapter) => count
+            + Number(Boolean(chapter.skipped_by_ai))
+            + (chapter.sections || []).filter(section => section.skipped_by_ai).length, 0);
+        if (reviewError) {
+            const detail = document.createElement('span');
+            detail.textContent = reviewError.message;
+            const message = `Chapters are ready, but automatic AI review failed: ${detail.innerHTML}. Use Recheck non-core parts to retry.`;
+            setSummaryStatus('error', `<i class="fas fa-exclamation-circle"></i> ${message}`);
+            showError(message);
+        } else if (aiSkippedCount) {
+            const message = `Chapters ready. AI automatically skipped ${aiSkippedCount} high-confidence non-core part(s) during playback. See the grey “AI skipped” labels in Chapters; edit a row to change its skip setting.`;
+            setSummaryStatus('complete', `<i class="fas fa-check-circle"></i> ${message}`);
+            showNotification(message, 'info');
+        } else {
+            setSummaryStatus('complete', '<i class="fas fa-check-circle"></i> Chapters ready. AI review found no high-confidence non-core parts to skip.');
+        }
     } catch (error) {
         showError(`Error generating chapters: ${error.message}`);
         const isModelError = /gemini|openai|model|429|404|quota|overload|unavailable|high demand/i.test(error.message);
@@ -762,7 +817,8 @@ export function updateChapters(chapters, {editing = false, preserveExpansion = f
         div.dataset.start = timestampSeconds(chapter.timestamp);
         if (chapter.flagged || chapter.skipped) {
             div.classList.add('outline-muted');
-            div.title = chapter.skipped ? 'Skipped during playback' : `Review suggested: ${chapter.flag_reason || 'Check this part'}`;
+            div.title = chapter.skipped_by_ai ? 'Automatically skipped during playback by AI'
+                : chapter.skipped ? 'Skipped during playback' : `Review suggested: ${chapter.flag_reason || 'Check this part'}`;
         }
         const timestamp = document.createElement('span');
         timestamp.className = 'chapter-timestamp';
@@ -777,6 +833,7 @@ export function updateChapters(chapters, {editing = false, preserveExpansion = f
         div.appendChild(timestamp);
         div.appendChild(number);
         div.appendChild(title);
+        if (chapter.skipped_by_ai) div.appendChild(aiSkippedBadge());
         div.appendChild(createChapterProjectButton(chapter, index, chapters));
         div.appendChild(createChapterDownloadButton(chapter, index, chapters));
         if (!editing) div.appendChild(createClipSelection(chapter, index, chapters));
@@ -1112,12 +1169,14 @@ function renderChapterSections(sections, chapterIndex, chapters, editing = false
         title.textContent = section.title;
         item.appendChild(timestamp);
         item.appendChild(title);
+        if (section.skipped_by_ai || chapters[chapterIndex].skipped_by_ai) item.appendChild(aiSkippedBadge());
         item.appendChild(createChapterProjectButton(section, chapterIndex, chapters, sectionIndex));
         item.appendChild(createChapterDownloadButton(section, chapterIndex, chapters, sectionIndex));
         if (!editing) item.appendChild(createClipSelection(section, chapterIndex, chapters, sectionIndex));
         if (!editing) item.appendChild(outlineControl('Edit section',
             {action: 'update', chapter: chapterIndex, section: sectionIndex}));
-        item.title = [section.skipped ? 'Skipped during playback' : '', section.flagged
+        item.title = [section.skipped_by_ai || chapters[chapterIndex].skipped_by_ai
+            ? 'Automatically skipped during playback by AI' : section.skipped ? 'Skipped during playback' : '', section.flagged
             ? `Review suggested: ${section.flag_reason || 'Check this part'}` : '', section.point || ''].filter(Boolean).join('\n');
         bindChapterSeek(item, timestampSeconds(section.timestamp), `Play section: ${section.title}`);
         list.appendChild(item);

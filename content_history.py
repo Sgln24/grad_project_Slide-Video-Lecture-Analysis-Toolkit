@@ -265,8 +265,6 @@ class ContentHistoryMiddleware(BaseHTTPMiddleware):
                 )
             except ValueError:
                 return await call_next(request)
-        elif len(parts) == 3 and parts[0] == "video_summary" and parts[2] == "generate":
-            video_id, label = parts[1], "Generate video summary"
         if not video_id or not label:
             return await call_next(request)
         try:

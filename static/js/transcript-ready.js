@@ -1,20 +1,17 @@
 const PREFERENCE_KEY = 'lectureseek-transcript-ready-action';
-const ACTIONS = ['ask', 'chapters', 'slides', 'both', 'none'];
+const ACTIONS = ['chapters', 'slides', 'both', 'none'];
 
 export function initTranscriptReady({ state, chapters, slides, notify, doc = document, storage = localStorage }) {
-    const prompt = doc.getElementById('transcriptReadyPrompt');
-    const remember = doc.getElementById('rememberTranscriptReady');
     const preference = doc.getElementById('transcriptReadyAction');
-    if (!prompt || !remember || !preference) return;
-    let pending = null;
+    if (!preference) return;
     const seen = new Map();
     const read = () => {
         try {
-            const value = storage.getItem(PREFERENCE_KEY) || 'ask';
-            return ACTIONS.includes(value) ? value : 'ask';
+            const value = storage.getItem(PREFERENCE_KEY) || 'chapters';
+            return ACTIONS.includes(value) ? value : 'chapters';
         } catch (error) {
             notify(`Could not read the transcript-ready preference: ${error.message}`, 'error');
-            return 'ask';
+            return 'chapters';
         }
     };
     const save = value => {
@@ -48,17 +45,6 @@ export function initTranscriptReady({ state, chapters, slides, notify, doc = doc
     };
     preference.value = read();
     preference.addEventListener('change', () => save(preference.value));
-    for (const button of prompt.querySelectorAll('[data-ready-action]')) {
-        button.addEventListener('click', () => {
-            const action = button.dataset.readyAction;
-            const item = pending;
-            if (!current(item)) { prompt.hidden = true; pending = null; return; }
-            if (remember.checked) save(action);
-            prompt.hidden = true;
-            pending = null;
-            void run(action, item);
-        });
-    }
     doc.addEventListener('newTranscriptReady', event => {
         // Let the loading flow finish installing the transcript and slide controls first.
         setTimeout(() => {
@@ -68,18 +54,7 @@ export function initTranscriptReady({ state, chapters, slides, notify, doc = doc
             if (seen.get(videoId) === signature) return;
             seen.set(videoId, signature);
             const item = { videoId, key: signature };
-            const action = read();
-            if (action === 'ask') {
-                pending = item;
-                remember.checked = false;
-                prompt.hidden = false;
-            } else {
-                void run(action, item, true);
-            }
+            void run(read(), item, true);
         }, 0);
-    });
-    doc.addEventListener('videoSelectionChanged', () => {
-        pending = null;
-        prompt.hidden = true;
     });
 }

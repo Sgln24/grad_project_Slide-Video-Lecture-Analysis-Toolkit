@@ -59,7 +59,6 @@ for (const token of ['--running-fg:', '--running-bg:', '--running-accent:']) {
 }
 for (const selector of [
     '.btn:is([aria-busy="true"], :has(.fa-spinner.fa-spin), :has(> .progress-elapsed.is-running))',
-    '#videoSummaryStatus > .progress-elapsed.is-running',
     '#transcriptContainer > .progress-elapsed.is-running',
     '#regenerateTranscriptAction',
     '#translationProgressText',

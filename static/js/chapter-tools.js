@@ -107,7 +107,7 @@ export function initChapterTools() {
             state.summaryGenerationInProgress = true;
             elements.generateSummaryBtn.disabled = true;
             refresh();
-            const runningLabel = operation === 'review' ? 'Reviewing possible disruptions'
+            const runningLabel = operation === 'review' ? 'Checking and skipping non-core parts...'
                 : operation === 'enhance' ? 'Reviewing topic boundaries...' : 'Translating saved text...';
             const stopElapsed = startProcessButton(button, runningLabel);
             try {
@@ -138,7 +138,7 @@ export function initChapterTools() {
                     }
                 }
                 showNotification(sameContext
-                    ? operation === 'review' ? 'Review complete. Grey suggestions stay included until you choose to skip them.'
+                    ? operation === 'review' ? 'AI review complete. High-confidence non-core parts were automatically skipped; see grey AI-skipped labels in Chapters.'
                         : operation === 'enhance' ? 'Chapters enhanced and saved.' : 'Translation saved. Timing and structure are unchanged.'
                     : 'Result saved for the video and content that were open when you started. Reload it to view the result.',
                 'success');

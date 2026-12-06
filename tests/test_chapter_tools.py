@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 import content_edits
@@ -42,7 +43,7 @@ class ChapterToolsTests(unittest.TestCase):
             "summary_processor": self.processor, "SUMMARIES_DIR": self.SUMMARIES_DIR,
             "SCENES_DIR": self.SCENES_DIR, "transcript_versions": transcript_versions,
             "copy": copy, "asyncio": asyncio, "scene_title": scene_title,
-            "logging": logging,
+            "logging": logging, "JSONResponse": JSONResponse, "summary_generation_tasks": {},
             "re": __import__("re"),
         }
         exec(compile(ast.Module(body=nodes, type_ignores=[]), "main.py", "exec"), self.namespace)
@@ -73,8 +74,17 @@ class ChapterToolsTests(unittest.TestCase):
         self.assertEqual(json.loads((self.SUMMARIES_DIR / "vid_summary_en.json").read_text()), result)
 
     def test_disruption_review_is_explicit_saved_and_does_not_verify_or_move_existing_boundaries(self):
+        reviewed = copy.deepcopy(self.chapters)
+        reviewed[0]["sections"][0].update(
+            title="Connection failure", flagged=True, skipped=True, skipped_by_ai=True,
+            flag_reason="Waiting for reconnection",
+        )
+        self.processor.review_disruptions = mock.AsyncMock(return_value=reviewed)
         result = self.action(operation="review")["content"]
         self.assertEqual(result[1]["timestamp"], self.chapters[1]["timestamp"])
+        self.assertEqual(result[0]["sections"][0]["title"], "Connection failure")
+        self.assertTrue(result[0]["sections"][0]["skipped"])
+        self.assertTrue(result[0]["sections"][0]["skipped_by_ai"])
         self.processor.review_disruptions.assert_awaited_once()
         self.processor._verify_chapter_boundaries.assert_not_awaited()
         self.processor._verify_section_boundaries.assert_not_awaited()

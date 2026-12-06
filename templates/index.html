@@ -305,17 +305,6 @@
             <p>Loading video and processing data...</p>
         </div>
 
-        <section id="transcriptReadyPrompt" class="transcript-ready-prompt" aria-labelledby="transcriptReadyHeading" aria-live="polite" hidden>
-            <strong id="transcriptReadyHeading"><i class="fas fa-check-circle" aria-hidden="true"></i> Transcript ready. Choose your next step</strong>
-            <p>Create chapters, detect slides, or start both together.</p>
-            <div class="row-actions">
-                <button class="btn btn-primary" type="button" data-ready-action="chapters">Chapters</button>
-                <button class="btn btn-secondary" type="button" data-ready-action="slides">Slides</button>
-                <button class="btn btn-primary" type="button" data-ready-action="both">Both</button>
-                <button class="btn btn-secondary" type="button" data-ready-action="none">Not now</button>
-                <label><input id="rememberTranscriptReady" type="checkbox"> Always do this when I upload new videos</label>
-            </div>
-        </section>
         <section id="transcriptJobStatus" class="transcript-job-status" aria-label="Transcript processing" hidden>
             <progress aria-label="Transcript processing progress"></progress>
             <span class="transcript-job-message" role="status"></span>
@@ -327,10 +316,6 @@
             <div class="course-lecture-notice-heading">
                 <small>Instructor-approved course lecture</small>
                 <h2 id="courseLectureTitle"></h2>
-            </div>
-            <div id="courseLectureSummaryPanel" class="course-lecture-summary" hidden>
-                <h3>Approved summary</h3>
-                <p id="courseLectureSummary"></p>
             </div>
             <button id="backToCourseBtn" class="btn btn-secondary" type="button">Back to course</button>
         </section>
@@ -462,9 +447,6 @@
                     </button>
                     <button class="tab-btn" data-tab="slides">
                         <i class="fas fa-file-alt"></i> Slide Content
-                    </button>
-                    <button id="videoSummaryNavBtn" class="tab-btn" data-tab="video-summary" title="Video summary">
-                        <i class="fas fa-video"></i> Summary
                     </button>
                     <button class="tab-btn" data-tab="quiz-generator" title="Generate and save timestamped lecture questions">
                         <i class="fas fa-question-circle"></i> Quiz Generator
@@ -769,14 +751,13 @@
                                 <details class="chapter-tools-disclosure">
                                     <summary>Outline tools</summary>
                                     <div class="chapter-tools-grid">
-                                        <button id="generateVideoSummaryBtn" class="btn btn-secondary btn-action" type="button" disabled>Generate video summary</button>
                                         <button id="enhanceChaptersBtn" class="btn btn-secondary btn-action" type="button" disabled>Enhance chapters</button>
-                                        <button id="reviewDisruptionsBtn" class="btn btn-secondary btn-action" type="button" disabled title="Suggest transcript-supported interruptions for review. Nothing is skipped automatically.">Flag disruptions</button>
+                                        <button id="reviewDisruptionsBtn" class="btn btn-secondary btn-action" type="button" disabled title="AI marks and skips only high-confidence non-core parts during playback. Nothing is deleted.">Recheck non-core parts</button>
                                         <label><input type="checkbox" id="chapterSlidesToggle"> Show detected slides in outline</label>
                                     </div>
                                 </details>
                                 <strong>Generation settings</strong>
-                                <label for="summaryModel">Chapter and summary model</label>
+                                <label for="summaryModel">Chapter model</label>
                                 <select id="summaryModel">
                                     <option value="" selected>Automatic: Groq first, then Gemini</option>
                                     <option value="gemini-3.8-flash">Gemini 3.8 Flash</option>
@@ -1102,46 +1083,6 @@
                             </div>
                         </div>
                     </div>
-                    <div class="tab-pane" id="video-summary-tab">
-                        <div class="controls-bar video-summary-controls">
-                            <button id="generateVideoSummaryTabBtn" class="btn btn-accent" type="button" disabled>Generate video summary</button>
-                            <p>Summarize the open transcript, then create a short video from the overview, chapter summaries, and detected slides.</p>
-                        </div>
-                        <details id="videoSummaryPanel" class="video-summary-panel" hidden>
-                            <summary id="videoSummaryHeading">Video summary</summary>
-                            <p id="videoSummaryText" dir="auto" tabindex="0" aria-label="Whole-video summary"></p>
-                            <div class="video-summary-actions">
-                                <button id="generateSummaryVideoBtn" class="btn btn-secondary btn-action" type="button" disabled>Generate short video</button>
-                                <a id="downloadSummaryVideoLink" class="btn btn-secondary btn-action" hidden download>Download MP4</a>
-                            </div>
-                            <small class="video-summary-video-help">Creates a silent, captioned video using this overview, saved chapter summaries, and detected slide images.</small>
-                            <video id="videoSummaryPreview" controls playsinline preload="metadata" hidden></video>
-                        </details>
-                        <section class="ai-summary-controls" aria-labelledby="aiSummaryHeading">
-                            <h3 id="aiSummaryHeading">Teacher-style AI narration</h3>
-                            <p>An AI voice explains the lecture concepts in a warm, measured teaching style, with transitions and examples where useful.</p>
-                            <label class="ai-summary-consent">
-                                <input id="aiSummaryExternalConsent" type="checkbox">
-                                I agree to send lecture text to Groq and narration text to Microsoft Edge TTS.
-                            </label>
-                            <button id="generateAiSummaryVideoBtn" class="btn btn-secondary btn-action" type="button" disabled>
-                                Generate teacher-style narrated video
-                            </button>
-                        </section>
-                        <section id="aiSummaryResult" class="ai-summary-result" hidden>
-                            <h3 id="aiSummaryTitle"></h3>
-                            <video id="aiSummaryPreview" controls playsinline preload="metadata"></video>
-                            <div class="video-summary-actions">
-                                <a id="downloadAiSummaryVideoLink" class="btn btn-secondary btn-action" hidden download>Download MP4</a>
-                                <a id="downloadAiSummaryManifest" class="btn btn-secondary btn-action" hidden download>Download slides manifest</a>
-                            </div>
-                            <details id="aiSummaryManifestPanel" class="ai-summary-manifest" hidden>
-                                <summary>Interactive slides and timings</summary>
-                                <div id="aiSummarySlideList" class="ai-summary-slide-list"></div>
-                            </details>
-                        </section>
-                        <p id="videoSummaryStatus" class="video-summary-status" role="status" aria-live="polite" hidden></p>
-                    </div>
                     <div class="tab-pane" id="quiz-generator-tab">
                         <section class="quiz-generator-panel" aria-labelledby="quizGeneratorHeading">
                             <h2 id="quizGeneratorHeading">AI Quiz Generator</h2>
@@ -1259,11 +1200,10 @@
             <div class="settings-section">
                 <label for="transcriptReadyAction">When a new transcript is ready</label>
                 <select id="transcriptReadyAction">
-                    <option value="ask">Ask me (recommended)</option>
-                    <option value="chapters">Start chapters</option>
-                    <option value="slides">Start slide detection</option>
-                    <option value="both">Start chapters and slide detection</option>
-                    <option value="none">Keep both manual</option>
+                    <option value="chapters">Automatically generate chapters and check for non-core parts (recommended)</option>
+                    <option value="slides">Automatically detect slides</option>
+                    <option value="both">Automatically generate chapters and detect slides</option>
+                    <option value="none">Keep processing manual</option>
                 </select>
             </div>
             <div class="settings-section">

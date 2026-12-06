@@ -216,9 +216,12 @@ export function initChapterProjects() {
         if (label) label.textContent = `${count} selected`;
         const parts = selected.map(input => JSON.parse(input.dataset.clipSelection));
         const sectionsOnly = count > 0 && parts.every(part => Number.isInteger(part.section_index));
-        const chaptersOnly = count > 1 && parts.every(part => !Number.isInteger(part.section_index));
+        const chaptersOnly = count > 0 && parts.every(part => !Number.isInteger(part.section_index));
         const chapterIndexes = parts.map(part => part.chapter_index).sort((a, b) => a - b);
-        const adjacentChapters = chaptersOnly && chapterIndexes.some((index, at) => at > 0 && index === chapterIndexes[at - 1] + 1);
+        const adjacentChapters = chaptersOnly && count > 1
+            && chapterIndexes.some((index, at) => at > 0 && index === chapterIndexes[at - 1] + 1);
+        const removableChapters = chaptersOnly
+            && parts.every(part => state.videoChapters?.[part.chapter_index]?.flagged);
         const ordered = parts.slice().sort((a, b) =>
             a.chapter_index - b.chapter_index || a.section_index - b.section_index);
         const adjacent = sectionsOnly && ordered.some((part, index) => {
@@ -231,7 +234,12 @@ export function initChapterProjects() {
         });
         const remove = document.getElementById('deleteSelectedSectionsBtn');
         const merge = document.getElementById('mergeSelectedSectionsBtn');
-        if (remove) remove.disabled = !sectionsOnly;
+        if (remove) {
+            remove.disabled = !sectionsOnly && !removableChapters;
+            const label = removableChapters ? 'Remove selected grey chapters' : 'Delete selected sections';
+            remove.title = label;
+            remove.setAttribute('aria-label', label);
+        }
         if (merge) {
             merge.disabled = !adjacent && !adjacentChapters;
             merge.title = merge.disabled

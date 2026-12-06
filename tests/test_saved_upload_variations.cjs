@@ -54,24 +54,8 @@ const read = name => fs.readFileSync(path.join(__dirname, '..', 'static', 'js', 
     assert.match(selectionBar, /id="mergeSelectedClips"/);
     assert(!downloadsMenu.includes('downloadSelectedClipsBtn'), 'Selection actions are not buried in Downloads');
     assert(!read('action-menus.js').includes("'Chapter actions'"), 'Chapter tools stay in the unified options panel');
-    assert.match(template, /id="summaryOptionsPanel"[\s\S]*id="edit-chapters-btn"[\s\S]*id="generateVideoSummaryBtn"/);
-    assert.match(template, /id="videoSummaryNavBtn" class="tab-btn" data-tab="video-summary"/);
-    assert.match(template, /id="video-summary-tab"/);
-    const divStack = [];
-    let summaryTabAncestors;
-    for (const match of template.matchAll(/<\/?div\b[^>]*>/g)) {
-        if (match[0].startsWith('</')) {
-            divStack.pop();
-            continue;
-        }
-        const id = match[0].match(/\bid="([^"]+)"/)?.[1] || '';
-        const classes = match[0].match(/\bclass="([^"]+)"/)?.[1].split(/\s+/) || [];
-        if (id === 'video-summary-tab') summaryTabAncestors = [...divStack];
-        divStack.push({id, classes});
-    }
-    assert(summaryTabAncestors?.some(ancestor => ancestor.classes.includes('tab-content')));
-    assert(!summaryTabAncestors?.some(ancestor => ancestor.id === 'slides-tab'),
-        'The summary pane is a sibling tab, not nested under Slide Content');
+    assert.match(template, /id="summaryOptionsPanel"[\s\S]*id="edit-chapters-btn"/);
+    assert(!template.includes('video-summary'), 'The removed Video Summary tab is not rendered');
 
     const select = {
         options: [], value: '', listeners: {},
