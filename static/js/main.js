@@ -25,6 +25,8 @@ import { initContentHistory } from './content-history.js';
 import { contentLanguage } from './content-languages.js';
 import { initSpeakerTimeline } from './speaker-timeline.js';
 import { initVideoSummary } from './video-summary.js';
+import { initQuizGenerator } from './quiz-generator.js';
+import { initAiSlideGenerator } from './ai-slide-generator.js?v=ai-slide-generator-20261019';
 import { initInlineEditor } from './content-editor.js';
 import { initOutlineEditor } from './outline-editor.js';
 import { initClipMerge } from './clip-merge.js';
@@ -571,6 +573,8 @@ function initApp() {
     initFrameScreenshot();
     initSpeakerTimeline();
     initVideoSummary();
+    initQuizGenerator();
+    initAiSlideGenerator();
     initChapterTools();
     initChapterProjects();
     document.addEventListener('chaptersUpdated', () => void refreshSavedExports());

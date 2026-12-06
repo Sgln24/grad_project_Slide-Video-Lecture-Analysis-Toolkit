@@ -7,6 +7,8 @@ import json
 import copy
 import logging
 import hashlib
+import io
+import uuid
 from typing import Optional, List, Dict, Any, Union
 from pathlib import Path
 import asyncio
@@ -41,7 +43,10 @@ from PIL import Image as PillowImage, UnidentifiedImageError
 from dotenv import load_dotenv
 from export_jobs import ExportJobStore, export_workspace, cleanup_export_workspace
 import library
+import instructor_lms
 import chapter_projects
+import fusion as fusion_tools
+import resource_finder as resource_finder_tools
 from starlette.background import BackgroundTask
 from ffmpeg_tools import media_executable
 from caption_exports import validate_captions, render_captioned_video, video_duration, caption_text, caption_filename, validate_caption_style, render_caption_preview, render_selectable_captions
@@ -65,23 +70,33 @@ from library_search import router as library_search_router
 import content_edits
 from content_languages import localized_scenes, scene_title
 import video_summary
+import summary_video
+from celery_app import celery_app
+from services.slide_generator_service import summary_job_paths
+from tasks.summary_video_tasks import generate_ai_summary_task
 from content_history import router as content_history_router, ContentHistoryMiddleware
+from routers.quiz import router as quiz_router
+from routers.ai_slide_deck import router as ai_slide_deck_router
 
 load_dotenv()
 
 # Initialize FastAPI app
 @asynccontextmanager
 async def lifespan(app):
+    instructor_lms.init_db()
     transcript_processor.restore_interrupted_speaker_jobs()
     yield
 
 
 app = FastAPI(lifespan=lifespan)
+app.include_router(instructor_lms.router)
 app.include_router(content_edits_router)
 app.include_router(chapter_projects_router)
 app.include_router(library.router)
 app.include_router(library_search_router)
 app.include_router(content_history_router)
+app.include_router(quiz_router)
+app.include_router(ai_slide_deck_router)
 app.add_middleware(ContentHistoryMiddleware)
 
 ensure_app_directories()
@@ -460,15 +475,153 @@ ocr_processor = OCRProcessor(send_sse_update=send_sse_update)
 
 # Routes
 
-@app.get("/", response_class=HTMLResponse)
-async def root(request: Request):
+def render_uncached_template(request: Request, name: str):
     response = templates.TemplateResponse(
-    request=request,
-    name="index.html"
+        request=request,
+        name=name,
     )
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     response.headers["Pragma"] = "no-cache"
     return response
+
+
+@app.get("/", response_class=HTMLResponse)
+async def home(request: Request):
+    return render_uncached_template(request, "home.html")
+
+
+@app.get("/workspace", response_class=HTMLResponse)
+async def workspace(request: Request):
+    return render_uncached_template(request, "index.html")
+
+
+@app.get("/fusion", response_class=HTMLResponse)
+async def fusion_page(request: Request):
+    return render_uncached_template(request, "fusion.html")
+
+
+@app.get("/resource-finder", response_class=HTMLResponse)
+async def resource_finder_page(request: Request):
+    return render_uncached_template(request, "resource_finder.html")
+
+
+@app.post("/fusion_jobs")
+async def create_fusion_job(
+    video_sources: str = Form(""),
+    files: List[UploadFile] = File(default=[]),
+    allow_cloud_fallback: bool = Form(False),
+):
+    uploaded_documents = []
+    total_size = 0
+    try:
+        for upload in files:
+            remaining = fusion_tools.MAX_DOCUMENT_BYTES - total_size
+            data = await upload.read(remaining + 1)
+            total_size += len(data)
+            if total_size > fusion_tools.MAX_DOCUMENT_BYTES:
+                raise HTTPException(status_code=413, detail="Combined uploaded document size exceeds the 20 MB limit.")
+            document = io.BytesIO(data)
+            document.filename = upload.filename or ""
+            uploaded_documents.append(document)
+
+        job_id = uuid.uuid4().hex
+        output_dir = EXPORTS_DIR / "fusion" / job_id
+        try:
+            result = await asyncio.to_thread(
+                fusion_tools.run_local_fusion,
+                video_sources=[source.strip() for source in video_sources.split(",") if source.strip()],
+                uploaded_files=uploaded_documents,
+                output_dir=output_dir,
+                allow_cloud_fallback=allow_cloud_fallback,
+            )
+        except fusion_tools.FusionValidationError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        except RuntimeError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+        return {
+            "title": result["title"],
+            "source_count": len(result["sources"]),
+            "local_model": result["local_model"],
+            "relationships": result["relationships"],
+            "pptx_url": f"/fusion_exports/{job_id}/pptx",
+            "pdf_url": f"/fusion_exports/{job_id}/pdf",
+        }
+    finally:
+        for upload in files:
+            await upload.close()
+
+
+@app.get("/fusion_exports/{job_id}/{artifact}")
+async def download_fusion_artifact(job_id: str, artifact: str):
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id) or artifact not in {"pptx", "pdf"}:
+        raise HTTPException(status_code=404, detail="Fusion export not found.")
+    extension = "pptx" if artifact == "pptx" else "pdf"
+    path = EXPORTS_DIR / "fusion" / job_id / f"fusion_lecture.{extension}"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Fusion export not found.")
+    return FileResponse(path, filename=path.name)
+
+
+@app.post("/resource_finder/search")
+async def start_resource_finder_search(
+    topic: str = Form(""),
+    file: Optional[UploadFile] = File(None),
+    types: Optional[List[str]] = Form(None),
+    use_llm: bool = Form(True),
+    allow_cloud_fallback: bool = Form(False),
+):
+    data = None
+    filename = ""
+    try:
+        if file:
+            filename = file.filename or ""
+            data = await file.read(fusion_tools.MAX_DOCUMENT_BYTES + 1)
+            if len(data) > fusion_tools.MAX_DOCUMENT_BYTES:
+                raise HTTPException(status_code=413, detail="The uploaded file exceeds the 20 MB limit.")
+        try:
+            record = await asyncio.to_thread(
+                resource_finder_tools.find_resources,
+                topic=topic,
+                filename=filename,
+                data=data,
+                types=types,
+                use_llm=use_llm,
+                allow_cloud_fallback=allow_cloud_fallback,
+            )
+            return await asyncio.to_thread(resource_finder_tools.get_page, record["search_id"])
+        except resource_finder_tools.ResourceFinderError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+    finally:
+        if file:
+            await file.close()
+
+
+@app.get("/resource_finder/{search_id}")
+async def get_resource_finder_page(
+    search_id: str,
+    offset: int = 0,
+    resource_type: str = "",
+    platform: str = "",
+    difficulty: str = "",
+    language: str = "",
+):
+    filters = {
+        "type": resource_type,
+        "platform": platform,
+        "difficulty": difficulty,
+        "language": language,
+    }
+    try:
+        return await asyncio.to_thread(
+            resource_finder_tools.get_page,
+            search_id,
+            filters,
+            offset,
+        )
+    except resource_finder_tools.ResourceFinderError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
 
 @app.post("/upload_video")
 async def upload_video(background_tasks: BackgroundTasks, video: UploadFile = File(...)):
@@ -1253,8 +1406,14 @@ async def generate_summary(request: Request):
 
 @app.post("/video_summary/{video_id}/load")
 async def load_video_summary(video_id: str, data: dict):
-    path, _, _ = video_summary.summary_context(video_id, data)
-    return video_summary.load_summary(path)
+    path, _, language = video_summary.summary_context(video_id, data)
+    result = video_summary.load_summary(path)
+    if result.get("exists"):
+        key = summary_video.cache_key(video_id, result["summary"], language)
+        output = summary_video.video_path(video_id, key)
+        if output.is_file():
+            result["video_url"] = f"/video_summary/{video_id}/download?key={key}"
+    return result
 
 
 @app.post("/video_summary/{video_id}/generate")
@@ -1267,6 +1426,161 @@ async def generate_video_summary(video_id: str, data: dict):
     except Exception as error:
         logging.exception("Whole-video summary failed for %s", video_id)
         raise HTTPException(502, f"Could not generate the video summary: {error}") from error
+
+
+@app.post("/video_summary/{video_id}/render")
+async def render_video_summary(video_id: str, data: dict):
+    path, _, language = video_summary.summary_context(video_id, data)
+    saved = video_summary.load_summary(path)
+    if not saved.get("exists"):
+        raise HTTPException(400, "Generate a video summary before creating the short video.")
+    try:
+        output, duration = await asyncio.to_thread(
+            summary_video.render_video, video_id, saved["summary"], language,
+        )
+        return {
+            "success": True,
+            "duration_seconds": duration,
+            "video_url": f"/video_summary/{video_id}/download?key={output.stem}",
+        }
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+    except Exception as error:
+        logging.exception("Summary video rendering failed for %s", video_id)
+        raise HTTPException(502, f"Could not create the summary video: {error}") from error
+
+
+@app.get("/video_summary/{video_id}/download")
+async def download_video_summary(video_id: str, key: str):
+    try:
+        path = summary_video.video_path(video_id, key)
+    except ValueError as error:
+        raise HTTPException(404, "Summary video not found.") from error
+    if not path.is_file():
+        raise HTTPException(404, "Summary video not found.")
+    return FileResponse(
+        path, filename=f"lecture-summary-{video_id}.mp4", media_type="video/mp4",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/lectures/{video_id}/generate-ai-slides-summary", status_code=202)
+async def generate_ai_slides_summary(video_id: str, request: Request):
+    try:
+        data = await request.json()
+    except ValueError as error:
+        raise HTTPException(400, "Expected JSON request data.") from error
+    if not isinstance(data, dict):
+        raise HTTPException(400, "Expected summary options.")
+    if data.get("external_processing_consent") is not True:
+        raise HTTPException(
+            400,
+            "Consent is required before transcript text is sent to Groq and narration text to Edge TTS.",
+        )
+
+    _, transcript, language = video_summary.summary_context(video_id, data)
+    if len(transcript) > 20_000 or sum(len(item["text"]) for item in transcript) > 180_000:
+        raise HTTPException(400, "The transcript is too large for narrated slide generation.")
+    task_transcript = [
+        {
+            "text": item["text"],
+            "start": item.get("start") if isinstance(item.get("start"), (int, float)) else None,
+        }
+        for item in transcript
+        if item["text"].strip()
+    ]
+    raw_chapters = data.get("chapters", [])
+    if not isinstance(raw_chapters, list) or len(raw_chapters) > 200:
+        raise HTTPException(400, "Chapter summaries must be a list of at most 200 chapters.")
+    chapters = []
+    for chapter in raw_chapters:
+        if not isinstance(chapter, dict):
+            raise HTTPException(400, "Each chapter summary must be an object.")
+        title = chapter.get("title", "")
+        summary = chapter.get("summary", "")
+        if not isinstance(title, str) or not isinstance(summary, str):
+            raise HTTPException(400, "Chapter titles and summaries must be text.")
+        if title.strip() and summary.strip():
+            chapters.append({"title": title.strip(), "summary": summary.strip()})
+    if sum(len(chapter["title"]) + len(chapter["summary"]) for chapter in chapters) > 40_000:
+        raise HTTPException(400, "Chapter summaries are too large for narrated slide generation.")
+
+    task_id = uuid.uuid4().hex
+    try:
+        job_dir, output_path, manifest_path = summary_job_paths(video_id, task_id)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+    job_dir.mkdir(parents=True, exist_ok=False)
+    (job_dir / "job.json").write_text(json.dumps({
+        "video_id": video_id,
+        "task_id": task_id,
+        "created_at": time.time(),
+    }), encoding="utf-8")
+    try:
+        generate_ai_summary_task.apply_async(
+            args=[video_id, task_transcript, chapters, language],
+            task_id=task_id,
+        )
+    except Exception as error:
+        logging.exception("Could not queue narrated summary for %s", video_id)
+        shutil.rmtree(job_dir)
+        raise HTTPException(503, f"Could not queue the narrated summary task: {error}") from error
+
+    status_url = f"/lectures/{video_id}/generate-ai-slides-summary/{task_id}"
+    return JSONResponse(status_code=202, content={
+        "success": True,
+        "task_id": task_id,
+        "state": "PENDING",
+        "status_url": status_url,
+        "video_url": f"/static/exports/summary-videos/{video_id}/{task_id}/summary.mp4",
+        "manifest_url": f"/static/exports/summary-videos/{video_id}/{task_id}/manifest.json",
+        "output_path": str(output_path),
+        "manifest_path": str(manifest_path),
+        "manifest": None,
+    })
+
+
+@app.get("/lectures/{video_id}/generate-ai-slides-summary/{task_id}")
+async def get_ai_slides_summary_status(video_id: str, task_id: str):
+    try:
+        job_dir, output_path, manifest_path = summary_job_paths(video_id, task_id)
+    except ValueError as error:
+        raise HTTPException(404, "Summary task not found.") from error
+    metadata_path = job_dir / "job.json"
+    if not metadata_path.is_file():
+        raise HTTPException(404, "Summary task not found.")
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise HTTPException(500, "Could not read summary task metadata.") from error
+    if not isinstance(metadata, dict) or metadata.get("video_id") != video_id or metadata.get("task_id") != task_id:
+        raise HTTPException(404, "Summary task not found.")
+
+    task = celery_app.AsyncResult(task_id)
+    try:
+        task_state = task.state
+        task_info = task.info
+    except Exception as error:
+        logging.exception("Could not read narrated summary status for %s", task_id)
+        raise HTTPException(503, "Summary task status is temporarily unavailable.") from error
+    response = {
+        "task_id": task_id,
+        "state": task_state,
+        "output_path": str(output_path),
+        "manifest_path": str(manifest_path),
+        "video_url": f"/static/exports/summary-videos/{video_id}/{task_id}/summary.mp4",
+        "manifest_url": f"/static/exports/summary-videos/{video_id}/{task_id}/manifest.json",
+        "manifest": None,
+    }
+    if task_state == "SUCCESS":
+        if not isinstance(task_info, dict):
+            raise HTTPException(500, "Summary task completed without a result.")
+        response.update(task_info)
+    elif task_state == "FAILURE":
+        response["error"] = str(task_info)
+    elif task_state == "PROGRESS" and isinstance(task_info, dict):
+        response["progress"] = task_info
+    return response
 
 
 @app.get("/summary/{video_id}")

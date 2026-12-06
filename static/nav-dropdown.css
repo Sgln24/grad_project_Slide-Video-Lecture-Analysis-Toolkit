@@ -1,5 +1,6 @@
 .nav-dropdown{position:relative}
 .nav-dropdown>summary{list-style:none;cursor:pointer;color:var(--text-2);font-size:12px;user-select:none}
+.nav-dropdown>summary.is-active{background:var(--brand-soft);color:var(--brand)}
 .nav-dropdown>summary::-webkit-details-marker{display:none}
 .nav-dropdown>summary:hover,.nav-dropdown[open]>summary{color:var(--brand)}
 .nav-dropdown-menu{position:absolute;top:calc(100% + 10px);left:-12px;z-index:50;min-width:250px;padding:6px;border:1px solid var(--border-strong);border-radius:10px;background:var(--surface-1);box-shadow:0 14px 34px rgba(0,0,0,.18)}

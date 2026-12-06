@@ -108,6 +108,13 @@ class InstructorLmsTests(unittest.TestCase):
         self.assertEqual(student_signup.get("/api/lms/session").json()["user"]["email"], "taylor@example.com")
         self.assertEqual(student_signup.get("/api/lms/dashboard").json()["counts"]["courses"], 0)
 
+        duplicate_signup = student_signup.post("/api/lms/auth/register", json={
+            "name": "Duplicate Learner", "email": "TAYLOR@example.com",
+            "password": "student-password-789", "role": "student",
+        })
+        self.assertEqual(duplicate_signup.status_code, 409)
+        self.assertEqual(duplicate_signup.json()["detail"], "An account already uses this email address.")
+
         self.assertEqual(student_signup.post("/api/lms/auth/register", json={
             "name": "Blocked Instructor", "email": "blocked@example.com",
             "password": "instructor-password-789", "role": "instructor",
@@ -151,6 +158,31 @@ class InstructorLmsTests(unittest.TestCase):
             html = (templates / filename).read_text(encoding="utf-8")
             self.assertIn('href="/"', html, filename)
 
+    def test_lms_navigation_template_renders_links_instead_of_jinja_source(self):
+        for path in ("/instructor", "/student"):
+            with self.subTest(path=path):
+                response = self.instructor.get(path)
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn("{%", response.text)
+                self.assertIn('href="/"', response.text)
+                self.assertIn('href="/workspace"', response.text)
+                self.assertIn("AI tools", response.text)
+                self.assertIn('href="/resource-finder"', response.text)
+                self.assertIn(">Home</a>", response.text)
+
+    def test_ai_tools_panel_is_shared_by_student_and_instructor_dashboards(self):
+        script = (Path(instructor_lms.__file__).resolve().parent / "static" / "js" / "instructor.js").read_text(
+            encoding="utf-8"
+        )
+        instructor_dashboard = script.split("async function renderDashboard()", 1)[1].split(
+            "function renderStudentDashboard", 1
+        )[0]
+        student_dashboard = script.split("function renderStudentDashboard(data)", 1)[1].split(
+            "function courseCards", 1
+        )[0]
+        self.assertIn("${aiToolsPanel()}", instructor_dashboard)
+        self.assertIn("${aiToolsPanel()}", student_dashboard)
+
     def test_auth_roles_course_privacy_and_student_published_content(self):
         anonymous = TestClient(self.instructor.app)
         anonymous.cookies.clear()
@@ -161,7 +193,11 @@ class InstructorLmsTests(unittest.TestCase):
         with instructor_lms._connect() as db:
             db.execute("INSERT INTO lectures VALUES(?,?,?,?,?,?,?,?,?,?)", (
                 lecture_id, self.course["id"], None, "Draft lecture", "mediahash0001", None,
-                "draft", json.dumps({"transcript": [{"start": 0, "text": "Draft"}]}), None,
+                "draft", json.dumps({
+                    "transcript": [{"start": 0, "text": "Approved transcript"}],
+                    "chapters": [{"timestamp": "00:00", "title": "Welcome"}],
+                    "summary": "Approved summary",
+                }), None,
                 instructor_lms._now(),
             ))
         module = self.instructor.post(
@@ -208,7 +244,14 @@ class InstructorLmsTests(unittest.TestCase):
         self.assertTrue(instructor_lms.legacy_video_access_allowed(
             self.student_request(), "mediahash0001",
         ))
-        self.assertEqual(self.student.get(f"/api/lms/lectures/{lecture_id}").status_code, 200)
+        student_lecture = self.student.get(f"/api/lms/lectures/{lecture_id}")
+        self.assertEqual(student_lecture.status_code, 200)
+        self.assertTrue(student_lecture.json()["approved_at"])
+        self.assertEqual(student_lecture.json()["content"], {
+            "transcript": [{"start": 0, "text": "Approved transcript"}],
+            "chapters": [{"timestamp": "00:00", "title": "Welcome"}],
+            "summary": "Approved summary",
+        })
 
     def test_private_course_share_link_and_public_enrollment(self):
         private = self.instructor.post("/api/lms/courses", json={
@@ -362,6 +405,97 @@ class InstructorLmsTests(unittest.TestCase):
         })
         self.assertEqual(changed.status_code, 409)
 
+    def test_quiz_questions_can_be_saved_as_video_checkpoints_with_skip_policies(self):
+        self.instructor.put(f"/api/lms/courses/{self.course['id']}", json={
+            "title": "Foundations", "description": "", "status": "published",
+        })
+        lecture_id = "quiz_checkpoint_lecture"
+        with instructor_lms._connect() as db:
+            db.execute("INSERT INTO lectures VALUES(?,?,?,?,?,?,?,?,?,?)", (
+                lecture_id, self.course["id"], None, "Quiz lecture", "quizcheckpointmedia",
+                None, "published", "{}", instructor_lms._now(), instructor_lms._now(),
+            ))
+        created = self.instructor.post(
+            f"/api/lms/courses/{self.course['id']}/quizzes",
+            json={
+                "title": "Video quiz",
+                "questions": [
+                    {
+                        "prompt": "May this be skipped?",
+                        "kind": "multiple_choice",
+                        "options": ["Yes", "No"],
+                        "answer": "Yes",
+                        "points": 1,
+                        "lecture_id": lecture_id,
+                        "position_seconds": 4.5,
+                        "allow_skip": True,
+                    },
+                    {
+                        "prompt": "Must this be answered?",
+                        "kind": "true_false",
+                        "answer": "True",
+                        "points": 1,
+                        "lecture_id": lecture_id,
+                        "position_seconds": 9,
+                        "allow_skip": False,
+                    },
+                ],
+            },
+        )
+        self.assertEqual(created.status_code, 200, created.text)
+        quiz_id = created.json()["id"]
+        instructor_quiz = self.instructor.get(f"/api/lms/quizzes/{quiz_id}").json()
+        self.assertEqual(instructor_quiz["questions"][0]["position_seconds"], 4.5)
+        self.assertTrue(instructor_quiz["questions"][0]["allow_skip"])
+        self.assertFalse(instructor_quiz["questions"][1]["allow_skip"])
+        self.assertEqual(
+            self.student.get(f"/api/lms/lectures/{lecture_id}/checkpoints").json()["checkpoints"],
+            [],
+        )
+        published = self.instructor.put(
+            f"/api/lms/quizzes/{quiz_id}", json={"status": "published"},
+        )
+        self.assertEqual(published.status_code, 200, published.text)
+
+        checkpoints = self.student.get(
+            f"/api/lms/lectures/{lecture_id}/checkpoints",
+        ).json()["checkpoints"]
+        self.assertEqual(len(checkpoints), 2)
+        self.assertTrue(checkpoints[0]["allow_skip"])
+        self.assertNotIn("answer", checkpoints[0])
+        self.assertFalse(checkpoints[1]["allow_skip"])
+        checkpoint_endpoint = f"/api/lms/lectures/{lecture_id}/video-events"
+        session_id = "55d1d149-2a7f-4e16-9ad3-c12bc42e6fa6"
+        skipped = self.student.post(checkpoint_endpoint, json={
+            "session_id": session_id,
+            "event_type": "checkpoint_skipped",
+            "position_seconds": 4.5,
+            "duration_seconds": 20,
+            "checkpoint_id": checkpoints[0]["id"],
+        })
+        self.assertEqual(skipped.status_code, 200, skipped.text)
+        cannot_skip = self.student.post(checkpoint_endpoint, json={
+            "session_id": session_id,
+            "event_type": "checkpoint_skipped",
+            "position_seconds": 9,
+            "duration_seconds": 20,
+            "checkpoint_id": checkpoints[1]["id"],
+        })
+        self.assertEqual(cannot_skip.status_code, 409)
+        answered = self.student.post(
+            f"/api/lms/lectures/{lecture_id}/checkpoints/{checkpoints[1]['id']}/responses",
+            json={"answer": "True"},
+        )
+        self.assertEqual(answered.status_code, 200, answered.text)
+        changed = self.instructor.put(f"/api/lms/quizzes/{quiz_id}", json={
+            "title": "Video quiz",
+            "questions": instructor_quiz["questions"],
+        })
+        self.assertEqual(changed.status_code, 409)
+        self.assertEqual(
+            self.instructor.delete(f"/api/lms/quizzes/{quiz_id}").status_code, 409,
+        )
+
     def test_video_checkpoint_questions_persist_responses_and_enforce_access(self):
         self.instructor.put(f"/api/lms/courses/{self.course['id']}", json={
             "title": "Foundations", "description": "", "status": "published",
@@ -375,16 +509,19 @@ class InstructorLmsTests(unittest.TestCase):
         endpoint = f"/api/lms/lectures/{lecture_id}/checkpoints"
         payload = {
             "position_seconds": 4.5, "prompt": "Which option is correct?",
-            "kind": "multiple_choice", "options": ["Correct", "Incorrect"], "answer": "Correct",
+            "kind": "multiple_choice", "options": ["Correct", "Incorrect"],
+            "answer": " Correct ", "allow_skip": True,
         }
         created = self.instructor.post(endpoint, json=payload)
         self.assertEqual(created.status_code, 200, created.text)
         checkpoint_id = created.json()["id"]
         instructor_list = self.instructor.get(endpoint).json()["checkpoints"]
         self.assertEqual(instructor_list[0]["answer"], "Correct")
+        self.assertTrue(instructor_list[0]["allow_skip"])
         student_list = self.student.get(endpoint).json()["checkpoints"]
         self.assertNotIn("answer", student_list[0])
         self.assertIsNone(student_list[0]["response"])
+        self.assertTrue(student_list[0]["allow_skip"])
         self.assertEqual(self.instructor.post(
             f"{endpoint}/{checkpoint_id}/responses", json={"answer": "Correct"},
         ).status_code, 403)

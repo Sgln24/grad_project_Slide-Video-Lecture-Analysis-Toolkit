@@ -1,4 +1,14 @@
 services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
   slidedec:
     build:
       context: .
@@ -9,24 +19,56 @@ services:
       - "8000:8000"
     env_file:
       - .env
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    depends_on:
+      redis:
+        condition: service_healthy
     volumes:
       # Preserve the project's static assets and generated files on the host.
       # This assumes the repository's existing static/ directory is present.
       - ./static:/app/static
+      # Keep the app entrypoint and templates in sync without rebuilding the image.
+      - ./main.py:/app/main.py
+      - ./instructor_lms.py:/app/instructor_lms.py
+      - ./schemas.py:/app/schemas.py
+      - ./routers:/app/routers
+      - ./summary_video.py:/app/summary_video.py
+      - ./celery_app.py:/app/celery_app.py
+      - ./services:/app/services
+      - ./tasks:/app/tasks
+      - ./templates:/app/templates
       # Persist downloaded Hugging Face / PyTorch model caches between runs.
       - slidedec_hf_cache:/root/.cache/huggingface
       - slidedec_torch_cache:/root/.cache/torch
     restart: unless-stopped
     init: true
-    
-  ollama:
-    image: ollama/ollama
-    container_name: ollama
+
+  summary-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: slidedec:local
+    container_name: slidedec-summary-worker
+    env_file:
+      - .env
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: ["celery", "-A", "celery_app.celery_app", "worker", "--loglevel=INFO", "--concurrency=1"]
     volumes:
-      - ollama_data:/root/.ollama
+      - ./static:/app/static
+      - ./summary_video.py:/app/summary_video.py
+      - ./celery_app.py:/app/celery_app.py
+      - ./services:/app/services
+      - ./tasks:/app/tasks
     restart: unless-stopped
-    
+    init: true
+
 volumes:
   slidedec_hf_cache:
   slidedec_torch_cache:
-  ollama_data:

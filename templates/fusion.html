@@ -7,6 +7,7 @@
     <title>LectureSeek · Lecture Fusion</title>
     <script src="/static/js/theme.js"></script>
     <link rel="stylesheet" href="/static/theme.css">
+    <link rel="stylesheet" href="/static/nav-dropdown.css">
     <link rel="stylesheet" href="/static/app.css">
 </head>
 <body class="app-page">
@@ -35,9 +36,9 @@
         <section class="card" aria-labelledby="fusionRunTitle">
             <h2 id="fusionRunTitle">2. Create the fused lecture</h2>
             <label class="check" for="fusionCloud">
-                <input id="fusionCloud" type="checkbox" checked>
-                <span>Cloud fallback (Groq)
-                    <small>Local Ollama is used first. Only if it is unavailable are excerpts of your sources sent to Groq (needs <code>GROQ_API_KEY</code>).</small>
+                <input id="fusionCloud" type="checkbox">
+                <span>Use Groq AI
+                    <small>When selected, excerpts of your sources are sent to Groq to write a unified narrative (needs <code>GROQ_API_KEY</code>).</small>
                 </span>
             </label>
             <div class="actions">

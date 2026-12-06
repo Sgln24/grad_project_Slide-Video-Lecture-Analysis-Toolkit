@@ -1,9 +1,9 @@
 // index.js - Entry point for non-module environments
 // This file is used to import all modules and expose them to the global scope
 
-import { initApp } from './main.js';
+import { initApp } from './main.js?v=course-lecture-workspace-v2';
 import { elements } from './elements.js';
-import { loadUploadedVideo } from './api-module.js';
+import { loadUploadedVideo, openCourseLectureInWorkspace } from './api-module.js';
 import { addSavedCaptionVariation } from './caption-export.js';
 
 // Example videos that have been pre-processed
@@ -106,6 +106,8 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (error) {
         console.error('Video selector initialization failed:', error);
     }
+    const courseLectureId = new URLSearchParams(window.location.search).get('lms_lecture_id');
+    if (courseLectureId) void openCourseLectureInWorkspace(courseLectureId);
     // Size the player to the real video shape so no black bars surround it.
     const player = document.getElementById('videoPlayer');
     player?.addEventListener('loadedmetadata', () => {

@@ -13,6 +13,7 @@ WORKDIR /app
 # The additional shared libraries support OpenCV and numerical/ML packages.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    fonts-dejavu-core \
     tesseract-ocr \
     tesseract-ocr-eng \
     tesseract-ocr-ara \

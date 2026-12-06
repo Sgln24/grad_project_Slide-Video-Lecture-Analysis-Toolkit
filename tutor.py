@@ -18,9 +18,7 @@ try:
 except ImportError:  # pragma: no cover
     OpenAI = None
 
-LOCAL_TUTOR_MODEL = os.getenv("TUTOR_LOCAL_MODEL", "llama3.2:3b")
-CLOUD_FALLBACK_MODEL = os.getenv("TUTOR_GROQ_MODEL", "openai/gpt-oss-20b")
-LOCAL_TUTOR_HOST = os.getenv("OLLAMA_HOST") or os.getenv("OLLAMA_BASE_URL") or "http://127.0.0.1:11434"
+GROQ_MODEL = os.getenv("TUTOR_GROQ_MODEL", "openai/gpt-oss-20b")
 TUTOR_SESSIONS: Dict[str, List[Dict[str, str]]] = {}
 
 
@@ -216,16 +214,8 @@ def retrieve_relevant_segments(question: str, segments: Iterable[Dict[str, Any]]
     return ranked[:limit]
 
 
-def _local_ollama_available(model_name: str = LOCAL_TUTOR_MODEL) -> bool:
-    try:
-        request = Request(f"{LOCAL_TUTOR_HOST.rstrip('/')}/api/tags", method="GET")
-        with urlopen(request, timeout=2.5) as response:
-            payload = json.loads(response.read().decode("utf-8", errors="replace"))
-        names = {model.get("name", "") for model in payload.get("models", []) if isinstance(model, dict)}
-        normalized = model_name.replace("ollama://", "")
-        return any(name == normalized or name.startswith(normalized.rstrip(":*")) for name in names)
-    except Exception:
-        return False
+def groq_disabled() -> bool:
+    return os.getenv("TUTOR_LOCAL_ONLY", "false").lower() not in {"0", "false", "no"}
 
 
 TUTOR_SYSTEM_PROMPT = (
@@ -242,41 +232,16 @@ def _format_evidence(evidence: List[Dict[str, Any]]) -> str:
     return "\n".join(f"[{_format_timestamp(item['start'])}] {item['text']}" for item in ordered)
 
 
-def _call_local_model(question: str, evidence: List[Dict[str, Any]], history: List[Dict[str, str]]) -> str:
-    context = _format_evidence(evidence)
-    prior = "\n".join(f"{turn['role'].upper()}: {turn['text']}" for turn in history[-4:])
-    prompt = (
-        f"{TUTOR_SYSTEM_PROMPT}\n\n"
-        f"Conversation context:\n{prior}\n\nLecture evidence:\n{context}\n\nQuestion:\n{question}\n\nAnswer:"
-    )
-    payload = {
-        "model": LOCAL_TUTOR_MODEL,
-        "prompt": prompt,
-        "stream": False,
-        "options": {"temperature": 0.2},
-    }
-    request = Request(
-        f"{LOCAL_TUTOR_HOST.rstrip('/')}/api/generate",
-        method="POST",
-        headers={"Content-Type": "application/json"},
-        data=json.dumps(payload).encode("utf-8"),
-    )
-    try:
-        with urlopen(request, timeout=30) as response:
-            data = json.loads(response.read().decode("utf-8", errors="replace"))
-        return str(data.get("response", "")).strip()
-    except Exception:
-        return ""
-
-
-def _call_groq_fallback(question: str, evidence: List[Dict[str, Any]], history: List[Dict[str, str]]) -> str:
-    if not os.getenv("GROQ_API_KEY") or OpenAI is None:
-        raise TutorError("No Groq API key is configured for cloud fallback.")
+def _call_groq(question: str, evidence: List[Dict[str, Any]], history: List[Dict[str, str]]) -> str:
+    if not os.getenv("GROQ_API_KEY"):
+        raise TutorError("Groq AI was selected, but GROQ_API_KEY is not configured.")
+    if OpenAI is None:
+        raise TutorError("Groq AI requires the 'openai' package installed.")
     client = OpenAI(api_key=os.getenv("GROQ_API_KEY"), base_url="https://api.groq.com/openai/v1")
     context = _format_evidence(evidence)
     prior = "\n".join(f"{turn['role']}: {turn['text']}" for turn in history[-4:])
     response = client.chat.completions.create(
-        model=os.getenv("TUTOR_GROQ_MODEL", "openai/gpt-oss-20b"),
+        model=GROQ_MODEL,
         messages=[
             {"role": "system", "content": TUTOR_SYSTEM_PROMPT},
             {"role": "user", "content": f"Prior conversation:\n{prior}\n\nLecture evidence:\n{context}\n\nQuestion:\n{question}"},
@@ -338,9 +303,9 @@ def _deterministic_answer(question: str, evidence: List[Dict[str, Any]], externa
         f"({_format_timestamp(item.get('start', 0))}) {str(item.get('text', '')).strip()}" for item in ordered
     )
     answer = (
-        "No AI model is available right now, so here is what the lecture says about this, "
+        "Groq AI was not used for this answer, so here is what the lecture says about this, "
         f"in order: {excerpts}\n\n"
-        "Turn on the cloud option or start the local model (Ollama) to get a written explanation of the difference or concept."
+        "Enable Groq AI and configure GROQ_API_KEY to get an AI-written explanation."
     )
     if external:
         answer += " External references are separate from lecture-derived evidence and should be treated as supporting context, not as direct lecture claims."
@@ -363,20 +328,17 @@ def _build_lecture_answer(question: str, evidence: List[Dict[str, Any]], history
     if not evidence:
         lecture_sources = []
 
-    if os.getenv("TUTOR_LOCAL_ONLY", "false").lower() not in {"0", "false", "no"}:
+    if groq_disabled():
         allow_cloud_fallback = False
 
-    local_answer = _call_local_model(question, llm_evidence, history)
     used_cloud_fallback = False
     cloud_error = ""
-    if local_answer:
-        answer = local_answer
-    elif allow_cloud_fallback:
+    if allow_cloud_fallback:
         try:
-            answer = _call_groq_fallback(question, llm_evidence, history)
+            answer = _call_groq(question, llm_evidence, history)
             used_cloud_fallback = True
         except Exception as exc:
-            cloud_error = str(exc) or "Cloud fallback failed."
+            cloud_error = str(exc) or "Groq request failed."
             answer = _deterministic_answer(question, evidence, [])
     else:
         answer = _deterministic_answer(question, evidence, [])
@@ -398,8 +360,8 @@ def _build_lecture_answer(question: str, evidence: List[Dict[str, Any]], history
         "evidence_insufficient": not bool(evidence),
         "used_cloud_fallback": used_cloud_fallback,
         "cloud_fallback_notice": (
-            f"Cloud fallback failed: {cloud_error}" if cloud_error else
-            "User consented to Groq fallback for this request." if allow_cloud_fallback else "Cloud fallback is disabled for this request."
+            f"Groq request failed: {cloud_error}" if cloud_error else
+            "User consented to send lecture excerpts to Groq for this request." if allow_cloud_fallback else "Groq AI is disabled for this request."
         ),
         "source_count": len(lecture_sources),
     }
@@ -436,6 +398,6 @@ def answer_question(video_id: str, question: str, *, session_id: str = "default"
         "video_id": video_id,
         "question": question,
         "transcript_segments_available": bool(segments),
-        "local_model": LOCAL_TUTOR_MODEL,
-        "local_runtime": "ollama",
+        "local_model": GROQ_MODEL,
+        "local_runtime": "groq" if result["used_cloud_fallback"] else "deterministic",
     }

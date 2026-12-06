@@ -71,21 +71,20 @@ class MindmapTests(unittest.TestCase):
         self.assertTrue(all(item["bullets"] for item in result["revision"]))
         self.assertEqual(mindmap.load_cached("vid1")["video_id"], "vid1")
 
-    def test_llm_output_is_validated_and_fake_formulas_dropped(self):
+    def test_groq_output_is_validated_and_fake_formulas_dropped(self):
         llm = {"title": "Optimization", "summary": "Gradient descent lowers loss.", "key_points": ["Step along the gradient", 5],
                "formulas": ["w = w - lr * grad", "E = mc^2"]}
-        with patch.object(mindmap, "_ollama_json", return_value=llm):
-            result = mindmap.generate_mindmap("vid1")
+        with patch.object(mindmap, "_groq_json", return_value=llm):
+            result = mindmap.generate_mindmap("vid1", allow_cloud_fallback=True)
         node = result["root"]["children"][0]
         self.assertEqual(node["title"], "Optimization")
-        self.assertEqual(node["method"], "llm-local")
+        self.assertEqual(node["method"], "llm-groq")
         self.assertEqual([f["text"] for f in node["formulas"]], ["w = w - lr * grad"])
         self.assertEqual(len(node["key_points"]), 1)
-        self.assertFalse(result["cloud_used"])
+        self.assertTrue(result["cloud_used"])
 
-    def test_cloud_requires_consent_and_respects_local_only(self):
-        with patch.object(mindmap, "_ollama_json", return_value=None), \
-                patch.object(mindmap, "_groq_json", return_value={"summary": "x"}) as groq:
+    def test_groq_requires_consent_and_respects_local_only(self):
+        with patch.object(mindmap, "_groq_json", return_value={"summary": "x"}) as groq:
             result = mindmap.generate_mindmap("vid1")
             groq.assert_not_called()
             self.assertFalse(result["cloud_used"])
@@ -97,9 +96,10 @@ class MindmapTests(unittest.TestCase):
             self.assertTrue(result["cloud_used"])
             self.assertTrue(any("Groq" in n for n in result["notices"]))
 
-    def test_local_failure_falls_back_to_extractive(self):
-        with patch.object(mindmap, "_ollama_json", return_value=None):
+    def test_no_consent_uses_extractive_map(self):
+        with patch.object(mindmap, "_groq_json") as groq:
             result = mindmap.generate_mindmap("vid1")
+        groq.assert_not_called()
         self.assertEqual(result["methods"], ["extractive"])
 
     def test_errors(self):

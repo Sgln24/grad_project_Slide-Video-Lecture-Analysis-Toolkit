@@ -1,7 +1,6 @@
-"""Resource Finder: analyze a document or topic, search real discovery services, rank and filter.
+"""Resource Finder: analyze a document or topic, search discovery services, rank and filter.
 
-Local Ollama is used first for content analysis and relevance judgement; Groq is used only when
-the caller explicitly allows it, TUTOR_LOCAL_ONLY is not set, and the local model failed.
+Groq is used only when the caller explicitly allows it and TUTOR_LOCAL_ONLY is not set.
 Resources always come from the providers in resource_providers.py, never from a model.
 """
 from __future__ import annotations
@@ -18,11 +17,9 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
-from urllib.request import Request, urlopen
-
 import resource_providers as providers
 from fusion import FusionValidationError, MAX_DOCUMENT_BYTES, _detect_document_kind, extract_document_text
-from tutor import LOCAL_TUTOR_HOST, LOCAL_TUTOR_MODEL, OpenAI, _local_ollama_available
+from tutor import OpenAI, groq_disabled
 
 PAGE_SIZE = 10
 MAX_RESULTS = 200
@@ -47,7 +44,7 @@ class ResourceFinderError(ValueError):
 
 
 def local_only() -> bool:
-    return os.getenv("TUTOR_LOCAL_ONLY", "false").lower() not in {"0", "false", "no"}
+    return groq_disabled()
 
 
 # --- Extraction ---------------------------------------------------------------
@@ -111,20 +108,6 @@ def _parse_json(text: str) -> Optional[Any]:
         return None
 
 
-def _ollama(system: str, prompt: str) -> Optional[Any]:
-    if not _local_ollama_available():
-        return None
-    payload = {"model": LOCAL_TUTOR_MODEL, "prompt": f"{system}\n\n{prompt}", "stream": False, "format": "json",
-               "options": {"temperature": 0.1}}
-    request = Request(f"{LOCAL_TUTOR_HOST.rstrip('/')}/api/generate", method="POST",
-                      headers={"Content-Type": "application/json"}, data=json.dumps(payload).encode("utf-8"))
-    try:
-        with urlopen(request, timeout=90) as response:
-            return _parse_json(json.loads(response.read().decode("utf-8", "replace")).get("response", ""))
-    except Exception:
-        return None
-
-
 def _groq(system: str, prompt: str) -> Optional[Any]:
     if not os.getenv("GROQ_API_KEY") or OpenAI is None:
         return None
@@ -140,15 +123,23 @@ def _groq(system: str, prompt: str) -> Optional[Any]:
 
 def ask_llm(system: str, prompt: str, validate: Callable[[Any], Optional[Any]], *, allow_cloud: bool,
             notices: List[str], what: str) -> Tuple[Optional[Any], Optional[str]]:
-    """Try local first; cloud only if allowed and local failed or returned an unusable answer."""
-    result = validate(_ollama(system, prompt))
-    if result is not None:
-        return result, "local"
+    """Use Groq only with explicit consent; otherwise retain heuristic results."""
     if allow_cloud and not local_only():
+        if not os.getenv("GROQ_API_KEY"):
+            notices.append(
+                "Groq AI was selected, but GROQ_API_KEY is not configured; heuristic results will be used."
+            )
+            return None, None
+        if OpenAI is None:
+            notices.append("Groq AI requires the 'openai' package; heuristic results will be used.")
+            return None, None
         result = validate(_groq(system, prompt))
         if result is not None:
-            notices.append(f"The local model was unavailable or insufficient, so {what} was sent to Groq (cloud) with your consent.")
-            return result, "cloud"
+            notices.append(f"{what.capitalize()} was sent to Groq (cloud) with your consent.")
+            return result, "groq"
+        notices.append(
+            f"Groq could not provide a usable response for {what}; heuristic results will be used."
+        )
     return None, None
 
 
@@ -179,8 +170,8 @@ def analyze_content(text: str, topic: str, *, use_llm: bool, allow_cloud: bool, 
     refined, where = ask_llm(ANALYSIS_SYSTEM, prompt, _validate_analysis, allow_cloud=allow_cloud, notices=notices,
                              what="an excerpt of your document")
     if refined is None:
-        notices.append("Local AI analysis was unavailable, so keyword extraction was used." if not allow_cloud or local_only()
-                       else "AI analysis was unavailable, so keyword extraction was used.")
+        if not allow_cloud or local_only():
+            notices.append("Groq analysis was not used; keyword extraction was used.")
         return base
     return {
         "topic": topic.strip() or refined["topic"],
@@ -431,7 +422,7 @@ def find_resources(*, topic: str = "", filename: str = "", data: Optional[bytes]
     notices: List[str] = []
     allow_cloud = bool(allow_cloud_fallback) and not local_only()
     if allow_cloud_fallback and not allow_cloud:
-        notices.append("Cloud fallback is disabled because TUTOR_LOCAL_ONLY is set.")
+        notices.append("Groq AI is disabled because TUTOR_LOCAL_ONLY is set.")
     analysis = analyze_content(text, topic, use_llm=use_llm, allow_cloud=allow_cloud, notices=notices)
     queries = build_queries(analysis)
     warnings: List[str] = []

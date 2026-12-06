@@ -6,4 +6,12 @@
 .top-links { display: flex; flex-wrap: wrap; gap: 6px; }
 .top-links .button { padding: 7px 11px; font-size: 12px; }
 .top-links .button.is-active { border-color: var(--brand); background: var(--brand-soft); color: var(--brand); }
+.ai-tools-panel { margin: 20px 0; }
+.ai-tool-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.ai-tool-link { display: block; padding: 13px; border: 1px solid var(--border); border-radius: 9px; color: var(--text-1); text-decoration: none; transition: border-color .15s, transform .15s; }
+.ai-tool-link:hover { border-color: var(--brand); transform: translateY(-1px); }
+.ai-tool-link b, .ai-tool-link small { display: block; }
+.ai-tool-link b { font-size: 12px; }
+.ai-tool-link small { margin-top: 5px; color: var(--text-2); font-size: 11px; }
+@media (max-width: 720px) { .ai-tool-grid { grid-template-columns: 1fr; } }
 @media (max-width: 900px) { .top-links { display: none; } }

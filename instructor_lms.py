@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 import jwt
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.templating import Jinja2Templates
 from jwt import InvalidTokenError
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
@@ -28,6 +29,7 @@ from schemas import LoginRequest, RegisterRequest, SetupInstructorRequest
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
 DB_PATH = Path(os.getenv("SLIDEDEC_LMS_DB", str(Path(__file__).resolve().parent / "slidedec_lms.sqlite3")))
 SESSION_COOKIE = "slidedec_lms_session"
 SESSION_DAYS = 14
@@ -141,7 +143,9 @@ def init_db():
                 id TEXT PRIMARY KEY, lecture_id TEXT NOT NULL REFERENCES lectures(id) ON DELETE CASCADE,
                 position_seconds REAL NOT NULL, prompt TEXT NOT NULL,
                 kind TEXT NOT NULL CHECK(kind IN ('multiple_choice','true_false')),
-                options_json TEXT NOT NULL, answer_key TEXT NOT NULL, created_at TEXT NOT NULL
+                options_json TEXT NOT NULL, answer_key TEXT NOT NULL, created_at TEXT NOT NULL,
+                quiz_question_id TEXT UNIQUE REFERENCES questions(id) ON DELETE CASCADE,
+                allow_skip INTEGER NOT NULL DEFAULT 0 CHECK(allow_skip IN (0,1))
             );
             CREATE TABLE IF NOT EXISTS lecture_checkpoint_responses (
                 id TEXT PRIMARY KEY,
@@ -185,6 +189,14 @@ def init_db():
                           SELECT id,quiz_id,prompt,kind,options_json,answer_key,points,position FROM questions""")
             db.execute("DROP TABLE questions")
             db.execute("ALTER TABLE questions_new RENAME TO questions")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS quiz_question_placements (
+                question_id TEXT PRIMARY KEY REFERENCES questions(id) ON DELETE CASCADE,
+                lecture_id TEXT NOT NULL REFERENCES lectures(id) ON DELETE CASCADE,
+                position_seconds REAL NOT NULL,
+                allow_skip INTEGER NOT NULL DEFAULT 1 CHECK(allow_skip IN (0,1))
+            )
+        """)
         course_columns = {row["name"] for row in db.execute("PRAGMA table_info(courses)")}
         if "visibility" not in course_columns:
             db.execute("ALTER TABLE courses ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'")
@@ -198,6 +210,19 @@ def init_db():
             db.execute("ALTER TABLE quizzes ADD COLUMN time_limit_minutes INTEGER")
         if "attempt_limit" not in quiz_columns:
             db.execute("ALTER TABLE quizzes ADD COLUMN attempt_limit INTEGER NOT NULL DEFAULT 1")
+        checkpoint_columns = {
+            row["name"] for row in db.execute("PRAGMA table_info(lecture_checkpoints)")
+        }
+        if "quiz_question_id" not in checkpoint_columns:
+            db.execute(
+                "ALTER TABLE lecture_checkpoints ADD COLUMN quiz_question_id TEXT "
+                "REFERENCES questions(id) ON DELETE CASCADE"
+            )
+        if "allow_skip" not in checkpoint_columns:
+            db.execute(
+                "ALTER TABLE lecture_checkpoints ADD COLUMN allow_skip INTEGER NOT NULL DEFAULT 0 "
+                "CHECK(allow_skip IN (0,1))"
+            )
         submission_columns = {row["name"] for row in db.execute("PRAGMA table_info(submissions)")}
         if "attempt_number" not in submission_columns:
             db.execute("""
@@ -243,6 +268,8 @@ def init_db():
         db.execute("CREATE INDEX IF NOT EXISTS idx_video_events_lecture ON video_tracking_events(lecture_id,occurred_at)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_video_events_student ON video_tracking_events(student_id,lecture_id)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_checkpoints_lecture_position ON lecture_checkpoints(lecture_id,position_seconds)")
+        db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_checkpoint_quiz_question
+                      ON lecture_checkpoints(quiz_question_id) WHERE quiz_question_id IS NOT NULL""")
         db.execute("CREATE INDEX IF NOT EXISTS idx_checkpoint_responses_checkpoint ON lecture_checkpoint_responses(checkpoint_id,student_id)")
         db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_submissions_one_active_attempt
                       ON submissions(quiz_id,student_id) WHERE status='in_progress'""")
@@ -429,15 +456,13 @@ def _has_generated_content(video_id):
 
 
 @router.get("/instructor", response_class=HTMLResponse)
-def instructor_dashboard():
-    path = Path(__file__).resolve().parent / "templates" / "instructor.html"
-    return HTMLResponse(path.read_text(encoding="utf-8"))
+def instructor_dashboard(request: Request):
+    return templates.TemplateResponse(request=request, name="instructor.html")
 
 
 @router.get("/student", response_class=HTMLResponse)
-def student_dashboard():
-    path = Path(__file__).resolve().parent / "templates" / "instructor.html"
-    return HTMLResponse(path.read_text(encoding="utf-8"))
+def student_dashboard(request: Request):
+    return templates.TemplateResponse(request=request, name="instructor.html")
 
 
 @router.get("/api/lms/session")
@@ -481,29 +506,42 @@ def register(data: RegisterRequest):
     role = data.role
     if role not in ("student", "instructor"):
         raise HTTPException(400, "Choose student or instructor.")
-    with session_scope(DB_PATH) as db:
-        if role == "instructor" and db.execute(
-            select(User.id).where(User.role == "instructor").limit(1)
-        ).first():
-            raise HTTPException(
-                403,
-                "Instructor sign-up is by invitation. Ask an existing instructor to create your account.",
+    try:
+        with session_scope(DB_PATH) as db:
+            if role == "instructor" and db.execute(
+                select(User.id).where(User.role == "instructor").limit(1)
+            ).first():
+                raise HTTPException(
+                    403,
+                    "Instructor sign-up is by invitation. Ask an existing instructor to create your account.",
+                )
+            if db.execute(select(User.id).where(User.email == data.email).limit(1)).first():
+                raise HTTPException(409, "An account already uses this email address.")
+            user = User(
+                id=_id(), name=data.name, email=data.email,
+                password_hash=_password_hash(data.password), role=role, created_at=_now(),
             )
-        user = User(
-            id=_id(), name=data.name, email=data.email,
-            password_hash=_password_hash(data.password), role=role, created_at=_now(),
+            token, expires_at = _issue_access_token(user)
+            db.add(user)
+            db.flush()
+            db.add(LoginSession(
+                token_hash=hashlib.sha256(token.encode()).hexdigest(),
+                user_id=user.id, expires_at=expires_at,
+            ))
+            result = JSONResponse({
+                "user": {"id": user.id, "name": user.name, "email": user.email, "role": user.role},
+                "access_token": token, "token_type": "bearer", "expires_in": SESSION_DAYS * 86400,
+            })
+    except IntegrityError as error:
+        constraint_name = getattr(getattr(error.orig, "diag", None), "constraint_name", "")
+        error_text = str(error.orig).lower()
+        is_email_conflict = (
+            "email" in str(constraint_name).lower()
+            or ("email" in error_text and ("unique" in error_text or "duplicate" in error_text))
         )
-        token, expires_at = _issue_access_token(user)
-        db.add(user)
-        db.flush()
-        db.add(LoginSession(
-            token_hash=hashlib.sha256(token.encode()).hexdigest(),
-            user_id=user.id, expires_at=expires_at,
-        ))
-        result = JSONResponse({
-            "user": {"id": user.id, "name": user.name, "email": user.email, "role": user.role},
-            "access_token": token, "token_type": "bearer", "expires_in": SESSION_DAYS * 86400,
-        })
+        if not is_email_conflict:
+            raise
+        raise HTTPException(409, "An account already uses this email address.") from error
     _set_cookie(result, token)
     return result
 
@@ -1199,7 +1237,8 @@ def record_video_event(lecture_id: str, data: dict, user=Depends(current_user)):
         raise HTTPException(403, "Student access is required.")
     event_type = data.get("event_type")
     if not isinstance(event_type, str) or event_type not in {
-        "access", "play", "resume", "progress", "pause", "seek", "ended", "interrupted", "checkpoint",
+        "access", "play", "resume", "progress", "pause", "seek", "ended", "interrupted",
+        "checkpoint", "checkpoint_skipped",
     }:
         raise HTTPException(400, "Video event type is invalid.")
     try:
@@ -1219,7 +1258,7 @@ def record_video_event(lecture_id: str, data: dict, user=Depends(current_user)):
     if duration is not None and position > duration:
         raise HTTPException(400, "Video position exceeds the lecture duration.")
     checkpoint_id = data.get("checkpoint_id")
-    if event_type == "checkpoint":
+    if event_type in ("checkpoint", "checkpoint_skipped"):
         if not isinstance(checkpoint_id, str) or not checkpoint_id.strip() or len(checkpoint_id) > 100:
             raise HTTPException(400, "Checkpoint identifier is invalid.")
     elif checkpoint_id is not None:
@@ -1231,11 +1270,19 @@ def record_video_event(lecture_id: str, data: dict, user=Depends(current_user)):
     with _connect() as db:
         db.execute("BEGIN IMMEDIATE")
         lecture = _lecture(db, lecture_id, user)
-        if event_type == "checkpoint" and not db.execute(
-            "SELECT 1 FROM lecture_checkpoints WHERE id=? AND lecture_id=?",
-            (checkpoint_id, lecture_id),
-        ).fetchone():
-            raise HTTPException(404, "Checkpoint not found.")
+        if event_type in ("checkpoint", "checkpoint_skipped"):
+            checkpoint = db.execute(
+                """SELECT checkpoint.allow_skip FROM lecture_checkpoints checkpoint
+                   LEFT JOIN questions question ON question.id=checkpoint.quiz_question_id
+                   LEFT JOIN quizzes quiz ON quiz.id=question.quiz_id
+                   WHERE checkpoint.id=? AND checkpoint.lecture_id=?
+                   AND (checkpoint.quiz_question_id IS NULL OR quiz.status='published')""",
+                (checkpoint_id, lecture_id),
+            ).fetchone()
+            if checkpoint is None:
+                raise HTTPException(404, "Checkpoint not found.")
+            if event_type == "checkpoint_skipped" and not checkpoint["allow_skip"]:
+                raise HTTPException(409, "This in-video question cannot be skipped.")
         session = db.execute(
             "SELECT * FROM video_sessions WHERE id=?", (session_id,),
         ).fetchone()
@@ -1313,14 +1360,20 @@ def _normalize_checkpoint(data):
     options = data.get("options", ["True", "False"] if kind == "true_false" else [])
     if kind == "true_false":
         options = ["True", "False"]
-    if (not isinstance(options, list) or not 2 <= len(options) <= 8
-            or any(not isinstance(option, str) or not option.strip() or len(option) > 300
-                   for option in options)):
+    if not isinstance(options, list) or not 2 <= len(options) <= 8:
         raise HTTPException(400, "Multiple-choice checkpoints need 2–8 valid options.")
+    if any(not isinstance(option, str) or not option.strip() or len(option) > 300 for option in options):
+        raise HTTPException(400, "Multiple-choice checkpoints need 2–8 valid options.")
+    options = [option.strip() for option in options]
     answer = data.get("answer")
+    if isinstance(answer, str):
+        answer = answer.strip()
     if not isinstance(answer, str) or answer not in options:
         raise HTTPException(400, "Choose the correct answer from the checkpoint options.")
-    return float(position), prompt, kind, json.dumps(options), answer
+    allow_skip = data.get("allow_skip", False)
+    if not isinstance(allow_skip, bool):
+        raise HTTPException(400, "Checkpoint skip setting must be a boolean.")
+    return float(position), prompt, kind, json.dumps(options), answer, allow_skip
 
 
 @router.get("/api/lms/lectures/{lecture_id}/checkpoints")
@@ -1328,8 +1381,12 @@ def list_lecture_checkpoints(lecture_id: str, user=Depends(current_user)):
     with _connect() as db:
         _lecture(db, lecture_id, user)
         rows = db.execute(
-            """SELECT c.* FROM lecture_checkpoints c WHERE c.lecture_id=?
-               ORDER BY c.position_seconds,c.created_at""", (lecture_id,),
+            """SELECT c.* FROM lecture_checkpoints c
+               LEFT JOIN questions question ON question.id=c.quiz_question_id
+               LEFT JOIN quizzes quiz ON quiz.id=question.quiz_id
+               WHERE c.lecture_id=? AND (?='instructor' OR c.quiz_question_id IS NULL
+                   OR quiz.status='published')
+               ORDER BY c.position_seconds,c.created_at""", (lecture_id, user["role"]),
         ).fetchall()
         checkpoints = []
         for row in rows:
@@ -1337,6 +1394,8 @@ def list_lecture_checkpoints(lecture_id: str, user=Depends(current_user)):
                 "id": row["id"], "lecture_id": row["lecture_id"],
                 "position_seconds": row["position_seconds"], "prompt": row["prompt"],
                 "kind": row["kind"], "options": json.loads(row["options_json"]),
+                "allow_skip": bool(row["allow_skip"]),
+                "quiz_question_id": row["quiz_question_id"],
             }
             if user["role"] == "instructor":
                 item["answer"] = row["answer_key"]
@@ -1353,7 +1412,7 @@ def list_lecture_checkpoints(lecture_id: str, user=Depends(current_user)):
 @router.post("/api/lms/lectures/{lecture_id}/checkpoints")
 def create_lecture_checkpoint(lecture_id: str, data: dict, user=Depends(current_user)):
     _instructor(user)
-    position, prompt, kind, options, answer = _normalize_checkpoint(data)
+    position, prompt, kind, options, answer, allow_skip = _normalize_checkpoint(data)
     checkpoint_id = _id()
     with _connect() as db:
         lecture = _lecture(db, lecture_id, user)
@@ -1361,9 +1420,9 @@ def create_lecture_checkpoint(lecture_id: str, data: dict, user=Depends(current_
             raise HTTPException(409, "In-video questions require a lecture video.")
         db.execute(
             """INSERT INTO lecture_checkpoints
-               (id,lecture_id,position_seconds,prompt,kind,options_json,answer_key,created_at)
-               VALUES(?,?,?,?,?,?,?,?)""",
-            (checkpoint_id, lecture_id, position, prompt, kind, options, answer, _now()),
+               (id,lecture_id,position_seconds,prompt,kind,options_json,answer_key,allow_skip,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?)""",
+            (checkpoint_id, lecture_id, position, prompt, kind, options, answer, int(allow_skip), _now()),
         )
     return {"id": checkpoint_id, "success": True}
 
@@ -1371,15 +1430,19 @@ def create_lecture_checkpoint(lecture_id: str, data: dict, user=Depends(current_
 @router.put("/api/lms/checkpoints/{checkpoint_id}")
 def update_lecture_checkpoint(checkpoint_id: str, data: dict, user=Depends(current_user)):
     _instructor(user)
-    position, prompt, kind, options, answer = _normalize_checkpoint(data)
     with _connect() as db:
         checkpoint = db.execute(
-            """SELECT c.id,c.lecture_id FROM lecture_checkpoints c
+            """SELECT c.id,c.lecture_id,c.quiz_question_id,c.allow_skip FROM lecture_checkpoints c
                JOIN lectures l ON l.id=c.lecture_id JOIN courses co ON co.id=l.course_id
                WHERE c.id=? AND co.owner_id=?""", (checkpoint_id, user["id"]),
         ).fetchone()
         if checkpoint is None:
             raise HTTPException(404, "Checkpoint not found.")
+        if checkpoint["quiz_question_id"]:
+            raise HTTPException(409, "Edit this question in its course quiz.")
+        checkpoint_data = dict(data)
+        checkpoint_data.setdefault("allow_skip", bool(checkpoint["allow_skip"]))
+        position, prompt, kind, options, answer, allow_skip = _normalize_checkpoint(checkpoint_data)
         if db.execute(
             "SELECT 1 FROM lecture_checkpoint_responses WHERE checkpoint_id=? LIMIT 1",
             (checkpoint_id,),
@@ -1387,8 +1450,8 @@ def update_lecture_checkpoint(checkpoint_id: str, data: dict, user=Depends(curre
             raise HTTPException(409, "A checkpoint cannot be changed after students respond.")
         db.execute(
             """UPDATE lecture_checkpoints SET position_seconds=?,prompt=?,kind=?,
-               options_json=?,answer_key=? WHERE id=?""",
-            (position, prompt, kind, options, answer, checkpoint_id),
+               options_json=?,answer_key=?,allow_skip=? WHERE id=?""",
+            (position, prompt, kind, options, answer, int(allow_skip), checkpoint_id),
         )
     return {"success": True}
 
@@ -1398,12 +1461,14 @@ def delete_lecture_checkpoint(checkpoint_id: str, user=Depends(current_user)):
     _instructor(user)
     with _connect() as db:
         checkpoint = db.execute(
-            """SELECT c.id FROM lecture_checkpoints c
+            """SELECT c.id,c.quiz_question_id FROM lecture_checkpoints c
                JOIN lectures l ON l.id=c.lecture_id JOIN courses co ON co.id=l.course_id
                WHERE c.id=? AND co.owner_id=?""", (checkpoint_id, user["id"]),
         ).fetchone()
         if checkpoint is None:
             raise HTTPException(404, "Checkpoint not found.")
+        if checkpoint["quiz_question_id"]:
+            raise HTTPException(409, "Remove this question from its course quiz.")
         if db.execute(
             "SELECT 1 FROM lecture_checkpoint_responses WHERE checkpoint_id=? LIMIT 1",
             (checkpoint_id,),
@@ -1425,7 +1490,12 @@ def submit_lecture_checkpoint_response(
     with _connect() as db:
         _lecture(db, lecture_id, user)
         checkpoint = db.execute(
-            "SELECT options_json,answer_key FROM lecture_checkpoints WHERE id=? AND lecture_id=?",
+            """SELECT checkpoint.options_json,checkpoint.answer_key
+               FROM lecture_checkpoints checkpoint
+               LEFT JOIN questions question ON question.id=checkpoint.quiz_question_id
+               LEFT JOIN quizzes quiz ON quiz.id=question.quiz_id
+               WHERE checkpoint.id=? AND checkpoint.lecture_id=?
+               AND (checkpoint.quiz_question_id IS NULL OR quiz.status='published')""",
             (checkpoint_id, lecture_id),
         ).fetchone()
         if checkpoint is None:
@@ -1467,18 +1537,23 @@ def create_quiz(course_id: str, data: dict, user=Depends(current_user)):
                 raise ValueError
         except (ValueError, AttributeError):
             raise HTTPException(400, "Deadline must be an ISO date and time with timezone.")
-    normalized = _normalize_questions(questions)
     quiz_id, now = _id(), _now()
+    normalized = _normalize_questions(questions, quiz_id)
+    placements = _normalize_question_placements(questions)
     with _connect() as db:
         _course(db, course_id, user, instructor=True)
+        _validate_question_placements(db, course_id, normalized, placements)
         time_limit = _quiz_time_limit(data.get("time_limit_minutes"))
         attempt_limit = _quiz_attempt_limit(data.get("attempt_limit", 1))
         db.execute("""INSERT INTO quizzes(id,course_id,title,due_at,status,created_at,time_limit_minutes,attempt_limit)
                       VALUES(?,?,?,?,?,?,?,?)""",
                    (quiz_id, course_id, title, due_at, "draft", now, time_limit, attempt_limit))
-        db.executemany("INSERT INTO questions VALUES(?,?,?,?,?,?,?,?)",
-                       [(question_id, quiz_id, prompt, kind, options, answer, points, position)
-                        for question_id, prompt, kind, options, answer, points, position in normalized])
+        db.executemany(
+            """INSERT INTO questions
+               (id,quiz_id,prompt,kind,options_json,answer_key,points,position)
+               VALUES(?,?,?,?,?,?,?,?)""", normalized,
+        )
+        _save_quiz_question_placements(db, normalized, placements)
         _activity(db, course_id, user["id"], f"Created quiz “{title}”.")
     return {"id": quiz_id, "course_id": course_id, "title": title, "due_at": due_at, "status": "draft",
             "time_limit_minutes": time_limit, "attempt_limit": attempt_limit}
@@ -1517,9 +1592,23 @@ def update_quiz(quiz_id: str, data: dict, user=Depends(current_user)):
                 raise HTTPException(409, "Review the AI-suggested questions before saving them to a quiz.")
             if db.execute("SELECT 1 FROM submissions WHERE quiz_id=? LIMIT 1", (quiz_id,)).fetchone():
                 raise HTTPException(409, "Questions cannot be changed after a student starts this quiz.")
+            if db.execute(
+                """SELECT 1 FROM lecture_checkpoints c
+                   JOIN questions question ON question.id=c.quiz_question_id
+                   JOIN lecture_checkpoint_responses response ON response.checkpoint_id=c.id
+                   WHERE question.quiz_id=? LIMIT 1""", (quiz_id,),
+            ).fetchone():
+                raise HTTPException(409, "Questions cannot be changed after students answer in-video questions.")
             replacement = _normalize_questions(questions, quiz_id)
+            placements = _normalize_question_placements(questions)
+            _validate_question_placements(db, quiz["course_id"], replacement, placements)
             db.execute("DELETE FROM questions WHERE quiz_id=?", (quiz_id,))
-            db.executemany("INSERT INTO questions VALUES(?,?,?,?,?,?,?,?)", replacement)
+            db.executemany(
+                """INSERT INTO questions
+                   (id,quiz_id,prompt,kind,options_json,answer_key,points,position)
+                   VALUES(?,?,?,?,?,?,?,?)""", replacement,
+            )
+            _save_quiz_question_placements(db, replacement, placements)
         db.execute("""UPDATE quizzes SET title=?,status=?,due_at=?,time_limit_minutes=?,attempt_limit=?
                       WHERE id=?""", (title, status, due_at, time_limit, attempt_limit, quiz_id))
         _activity(db, quiz["course_id"], user["id"], f"{'Published' if status == 'published' else 'Updated'} quiz “{title}”.")
@@ -1563,6 +1652,70 @@ def _normalize_questions(questions, quiz_id=None):
     return normalized
 
 
+def _normalize_question_placements(questions):
+    placements = []
+    for index, question in enumerate(questions):
+        lecture_id = question.get("lecture_id") or ""
+        position = question.get("position_seconds")
+        allow_skip = question.get("allow_skip", True)
+        if not isinstance(lecture_id, str):
+            raise HTTPException(400, f"Question {index + 1} lecture is invalid.")
+        if not isinstance(allow_skip, bool):
+            raise HTTPException(400, f"Question {index + 1} skip setting must be true or false.")
+        if not lecture_id and position in (None, ""):
+            placements.append(None)
+            continue
+        if not lecture_id:
+            raise HTTPException(400, f"Choose a lecture for question {index + 1}.")
+        if question.get("kind", "multiple_choice") not in ("multiple_choice", "true_false"):
+            raise HTTPException(400, "Only multiple-choice and true/false questions can appear in a video.")
+        if (isinstance(position, bool) or not isinstance(position, (int, float))
+                or not math.isfinite(position) or position < 0 or position > 86400):
+            raise HTTPException(400, f"Question {index + 1} time must be between 0 and 86400 seconds.")
+        placements.append({
+            "lecture_id": lecture_id,
+            "position_seconds": float(position),
+            "allow_skip": allow_skip,
+        })
+    return placements
+
+
+def _validate_question_placements(db, course_id, questions, placements):
+    for question, placement in zip(questions, placements):
+        if placement is None:
+            continue
+        if not db.execute(
+            """SELECT 1 FROM lectures WHERE id=? AND course_id=? AND video_id IS NOT NULL""",
+            (placement["lecture_id"], course_id),
+        ).fetchone():
+            raise HTTPException(400, "Choose a video lecture in this course for each in-video question.")
+        if question[3] not in ("multiple_choice", "true_false"):
+            raise HTTPException(400, "Only multiple-choice and true/false questions can appear in a video.")
+
+
+def _save_quiz_question_placements(db, questions, placements):
+    for question, placement in zip(questions, placements):
+        if placement is None:
+            continue
+        question_id, _, prompt, kind, options, answer, _, _ = question
+        if kind == "true_false":
+            options = json.dumps(["True", "False"])
+        db.execute(
+            """INSERT INTO quiz_question_placements
+               (question_id,lecture_id,position_seconds,allow_skip) VALUES(?,?,?,?)""",
+            (question_id, placement["lecture_id"], placement["position_seconds"],
+             int(placement["allow_skip"])),
+        )
+        db.execute(
+            """INSERT INTO lecture_checkpoints
+               (id,lecture_id,position_seconds,prompt,kind,options_json,answer_key,created_at,
+                quiz_question_id,allow_skip)
+               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (_id(), placement["lecture_id"], placement["position_seconds"], prompt, kind,
+             options, answer, _now(), question_id, int(placement["allow_skip"])),
+        )
+
+
 def _quiz_time_limit(value):
     if value in (None, ""):
         return None
@@ -1589,6 +1742,13 @@ def delete_quiz(quiz_id: str, user=Depends(current_user)):
             raise HTTPException(404, "Quiz not found.")
         if db.execute("SELECT 1 FROM submissions WHERE quiz_id=? LIMIT 1", (quiz_id,)).fetchone():
             raise HTTPException(409, "A quiz with student attempts cannot be deleted.")
+        if db.execute(
+            """SELECT 1 FROM lecture_checkpoints c
+               JOIN questions question ON question.id=c.quiz_question_id
+               JOIN lecture_checkpoint_responses response ON response.checkpoint_id=c.id
+               WHERE question.quiz_id=? LIMIT 1""", (quiz_id,),
+        ).fetchone():
+            raise HTTPException(409, "A quiz with answered in-video questions cannot be deleted.")
         db.execute("DELETE FROM quizzes WHERE id=?", (quiz_id,))
         _activity(db, quiz["course_id"], user["id"], f"Deleted quiz “{quiz['title']}”.")
     return {"success": True}
@@ -1603,13 +1763,24 @@ def get_quiz(quiz_id: str, user=Depends(current_user)):
         _course(db, quiz["course_id"], user, published=user["role"] == "student")
         if user["role"] == "student" and quiz["status"] != "published":
             raise HTTPException(404, "Quiz not found.")
-        questions = db.execute("SELECT * FROM questions WHERE quiz_id=? ORDER BY position", (quiz_id,)).fetchall()
+        questions = db.execute(
+            """SELECT question.*,placement.lecture_id,placement.position_seconds,
+                      placement.allow_skip
+               FROM questions question
+               LEFT JOIN quiz_question_placements placement ON placement.question_id=question.id
+               WHERE question.quiz_id=? ORDER BY question.position""", (quiz_id,),
+        ).fetchall()
         result = []
         for row in questions:
             question = {"id": row["id"], "prompt": row["prompt"], "kind": row["kind"],
                         "options": json.loads(row["options_json"]), "points": row["points"]}
             if user["role"] == "instructor":
                 question["answer"] = row["answer_key"]
+                question["lecture_id"] = row["lecture_id"]
+                question["position_seconds"] = row["position_seconds"]
+                question["allow_skip"] = (
+                    bool(row["allow_skip"]) if row["lecture_id"] else True
+                )
             result.append(question)
         response = {"quiz": dict(quiz), "questions": result}
         if user["role"] == "student":

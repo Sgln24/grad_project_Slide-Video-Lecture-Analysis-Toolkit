@@ -67,6 +67,7 @@ These are the changes specifically described as fixes to the inherited project. 
 
 - Upload, translate, regenerate, select, and retain versions of transcripts.
 - Generate transcript-language chapters with topic sections, summaries, and optional slide titles.
+- Render a short, captioned MP4 from the saved video overview, chapter summaries, and detected slides. It is generated locally and has no narration. Google Slides API exposes presentation operations, not video-generation methods, so this workflow does not require Google account access.
 - Detect slides independently of transcript generation; run OCR, download slide images, and export OCR text.
 - Identify speakers without retranscribing, with controls and progress for speaker detection.
 - Create grouped HTML, Word, PDF, SCORM, transcript, and media exports, and retain completed exports for later viewing or download.
@@ -76,22 +77,21 @@ These are the changes specifically described as fixes to the inherited project. 
 
 ## Study tools in the lecture workspace
 
-After signing in, open **Lecture tools** from the learning space. **AI Tutor** and **AI Mind Map** are grouped with the transcript controls in the lecture workspace because they use the active lecture transcript. **Multi-Lecture Fusion** and **Resource Finder** each have a separate page, linked beside Home and available at `/fusion` and `/resource-finder`. Fusion combines saved lectures and/or documents; Resource Finder searches by topic or an uploaded document and supports result filters and pagination. The home page navbar has an **AI tools** dropdown (beside Platform) linking to Lecture Fusion and Resource Finder. All four features (Tutor, Mind Map, Fusion, Resource Finder) use a local model first and offer a Groq cloud fallback checkbox (on by default; it only runs when the local model is unavailable and `GROQ_API_KEY` is set). The AI Mind Map opens as a zoomable node-link diagram (click a topic for details and timestamps, use +/− to expand); Outline and Revision views remain. The AI Tutor answers in text and speaks only when you ask with the microphone button. Resource discovery uses external search providers, while Groq analysis/ranking is optional.
+After signing in, open **Lecture tools** from the learning space. **AI Tutor** and **AI Mind Map** are grouped with the transcript controls in the lecture workspace because they use the active lecture transcript. **Multi-Lecture Fusion** and **Resource Finder** each have a separate page, linked beside Home and available at `/fusion` and `/resource-finder`. Fusion combines saved lectures and/or documents; Resource Finder searches by topic or an uploaded document and supports result filters and pagination. The home page navbar has an **AI tools** dropdown (beside Platform) linking to Lecture Fusion and Resource Finder. Tutor, Mind Map, Fusion, and Resource Finder use deterministic/extractive processing by default; each sends relevant prompts or source excerpts to Groq only when you explicitly opt in and `GROQ_API_KEY` is configured. The AI Mind Map opens as a zoomable node-link diagram (click a topic for details and timestamps, use +/− to expand); Outline and Revision views remain. The AI Tutor answers in text and speaks only when you ask with the microphone button. Resource discovery uses external search providers; Groq analysis and ranking are optional.
 
 ## Local Multi-Lecture Fusion
 
-The project now includes a fusion workflow that accepts up to five lecture videos, uploaded source documents, or a supported mixed-source combination. A job validates the source count and aggregate document size before processing, rejects unsupported formats and corrupted files, and then builds a synthesized lecture using local evidence, with an optional Groq cloud fallback.
+The project now includes a fusion workflow that accepts up to five lecture videos, uploaded source documents, or a supported mixed-source combination. A job validates the source count and aggregate document size before processing, rejects unsupported formats and corrupted files, and builds a synthesized lecture using local evidence. Groq can optionally write the unified narrative when explicitly enabled.
 
 Key constraints:
 
 - Video limit: 5 sources per job.
 - Uploaded-document limit: 20 MB total per job.
 - Supported uploaded document types: `.txt`, `.md`, `.docx`, `.pdf`, and `.pptx`.
-- Local runtime requirement: Ollama is the required local model runtime.
-- Local model default: `llama3.2:3b`.
-- Cloud fallback is opt-in: when Ollama is unavailable and **Allow cloud fallback** is ticked (needs `GROQ_API_KEY`), excerpts of the source text are sent to Groq to write the unified narrative. Relationship discovery and exports always run locally.
+- No local model runtime is required.
+- Groq use is opt-in: tick **Use Groq AI** (needs `GROQ_API_KEY`) to send source excerpts to Groq for the unified narrative. Without consent, fusion still runs deterministic relationship discovery and exports locally.
 
-The fusion pipeline creates a local evidence graph, synthesizes a unified lecture narrative, and emits a PPTX plus a PDF export with traceable source references. The HTTP route is available at `/fusion_jobs` and the runtime status endpoint is `/fusion_runtime_status`.
+The fusion pipeline creates a local evidence graph, synthesizes a unified lecture narrative, and emits a PPTX plus a PDF export with traceable source references. The HTTP route is available at `/fusion_jobs`.
 
 ## Instructor and student LMS
 
@@ -171,9 +171,29 @@ earned points. Retakes remain visible as separate attempts. AI question
 suggestions are available from approved, published lecture transcripts and
 require instructor confirmation before being saved to a quiz.
 Instructors can also author multiple-choice and true/false questions at video
-timestamps. Enrolled students can submit one response per checkpoint; response
-counts and correctness rates are reported separately from course quizzes, with
-correctness withheld until at least five responses are available.
+timestamps, including quiz questions assigned to a course lecture. Quiz-linked
+questions appear in the student player only after their quiz is published.
+Instructors set each question's timestamp and whether students may skip it;
+required questions pause playback until answered. Enrolled students can submit
+one response per checkpoint; response counts and correctness rates are reported
+separately from course quizzes, with correctness withheld until at least five
+responses are available.
+
+The Lecture Tools **Quiz Generator** uses the configured Gemini/Groq provider
+chain in JSON mode and validates every response with Pydantic before saving it.
+Question timestamps are anchored by matching an exact quote from the generated
+question's transcript or slide-OCR evidence; unmatched quotes are rejected and
+the next configured provider is tried. Generated quizzes are stored per video
+under `static/exports/quizzes/`, can be retrieved with `GET /quiz/{video_id}`,
+and are regenerated with `POST /quiz/generate`. The tab supports question type,
+difficulty, language, and timestamped chapter scoping.
+
+The Lecture Tools **AI Slides** tab can generate a PDF slide deck from a
+loaded video's timestamped transcript, chapter summaries, and detected slide
+text. It can include nearby detected video frames as visuals.
+Users must explicitly consent before transcript, chapter-summary, and slide
+text is sent to the configured AI provider. Generated files are retained under
+`static/exports/ai-slide-decks/`.
 
 ### Key Features
 
@@ -859,6 +879,19 @@ single collapsed **Video summary** disclosure; an explicitly generated summary
 opens for reading. Generation progress and errors remain visible separately,
 without a permanent empty summary card above the chapters.
 
+**Narrated AI slides:** In Lecture tools → Summary, opt in to send the open
+transcript and chapter summaries to Groq (`openai/gpt-oss-120b` by default) and the
+generated narration text to Microsoft Edge TTS. Its AI voice uses a teacher-like,
+measured explanation with transitions instead of simply reading bullet points.
+The background worker renders
+1920×1080 slides, interleaves detected source slides, and returns a narrated MP4
+plus a clickable slide/timing manifest. Set `GROQ_API_KEY` in `.env`; Docker
+Compose starts the Redis broker and summary worker with the web app. Override
+the Groq chat model with `GROQ_LLM_MODEL` if needed. The older
+local captioned-video action remains available separately. The generation API
+returns `202` with a task/status URL; poll that URL for the completed MP4 path
+and interactive manifest.
+
 **Compact actions:** Primary generation/confirmation actions use the accent
 color; secondary actions and options share a neutral, compact button style.
 Dropdown actions use consistent full-width, left-aligned text rows rather than
@@ -1359,6 +1392,57 @@ The system requires pre-trained models (included in repository):
    - **Slide Detection**: Choose content cuts (default), adaptive slides, or existing transcript chapters; higher video and screenshot quality uses more time and storage
 
 ### Advanced Usage Examples
+
+#### Evaluating analysis quality
+
+The repository does not include manually verified reference annotations, so
+quality scores must be computed against references prepared for your own
+evaluation videos. Save them as JSON, for example:
+
+```json
+{
+  "videos": [
+    {
+      "video_id": "lecture-file-id",
+      "ground_truth": {
+        "slide_boundaries_seconds": [42.5, 96.0],
+        "transcript": "The manually checked lecture transcript.",
+        "ocr_by_scene": {
+          "0": "Title from the first slide",
+          "1": "Text from the second slide"
+        },
+        "retrieval_queries": [
+          {
+            "transcript_index": 0,
+            "relevant_scene_indices": [0]
+          }
+        ]
+      }
+    }
+  ]
+}
+```
+
+`slide_boundaries_seconds` lists slide transitions only; do not include the
+video start at zero. OCR references are keyed by zero-based scene index.
+Retrieval transcript indexes must match the generated embedding file. Add only
+the annotation fields you plan to measure.
+
+Run the evaluator from the repository root:
+
+```powershell
+python evaluate_dataset.py --references evaluation-references.json --output evaluation-results.json
+```
+
+It reads scene files from `static/scenes`, Whisper transcripts from
+`static/transcripts`, and transcript-to-slide relationships from the matching
+`*_embeddings.json` files. Use `--transcript-suffix _uploaded.json` to evaluate
+uploaded transcripts instead. The report includes boundary precision/recall/F1
+(default matching tolerance: 1 second), word error rate (WER), OCR character
+error rate (CER), and retrieval Precision@5/recall when corresponding references
+are present. Missing prediction files are listed as warnings and scored as
+empty predictions; no score is a benchmark claim unless the references were
+manually checked.
 
 #### 1. YouTube Video Analysis
 ```bash

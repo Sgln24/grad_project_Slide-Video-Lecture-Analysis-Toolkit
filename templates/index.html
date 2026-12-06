@@ -10,9 +10,10 @@
     <script src="/static/js/theme.js"></script>
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;700&display=swap">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
-    <link rel="stylesheet" href="/static/styles.css?v=slide-downloads-20261007">
+    <link rel="stylesheet" href="/static/styles.css?v=course-lecture-workspace-v2">
     <link rel="stylesheet" href="/static/compact-layout.css?v=slide-downloads-20261007">
     <link rel="stylesheet" href="/static/theme.css?v=visible-options-20261019">
+    <link rel="stylesheet" href="/static/nav-dropdown.css">
     <style>
         /* Styles for fuzzy search highlighting */
         .search-highlight {
@@ -109,7 +110,6 @@
                 <span class="brand-mark" aria-hidden="true"><i class="fas fa-play"></i></span>
                 <span class="brand-name">LectureSeek</span>
             </a>
-            {% set active = "/workspace" %}{% set link_class = "btn btn-secondary" %}{% include "_nav_links.html" %}
             <label class="theme-picker-label" for="workspaceTheme">Theme</label>
             <select id="workspaceTheme" data-theme-picker aria-label="Color theme">
                 <option value="light">Light</option>
@@ -323,6 +323,17 @@
             <button type="button" class="btn btn-secondary" data-job-stop>Stop</button>
             <button type="button" class="btn btn-secondary" data-job-dismiss hidden>Dismiss</button>
         </section>
+        <section id="courseLectureNotice" class="course-lecture-notice" aria-label="Instructor-approved course lecture" hidden>
+            <div class="course-lecture-notice-heading">
+                <small>Instructor-approved course lecture</small>
+                <h2 id="courseLectureTitle"></h2>
+            </div>
+            <div id="courseLectureSummaryPanel" class="course-lecture-summary" hidden>
+                <h3>Approved summary</h3>
+                <p id="courseLectureSummary"></p>
+            </div>
+            <button id="backToCourseBtn" class="btn btn-secondary" type="button">Back to course</button>
+        </section>
         <div class="main-content">
             <!-- Left column: Video player and timeline -->
             <div class="video-container">
@@ -332,7 +343,9 @@
                     <video id="videoPlayer" preload="auto" controls crossorigin="anonymous" style="cursor: pointer;">
                         Your browser does not support the video tag.
                     </video>
+                    <div id="courseCheckpointPrompt" class="course-checkpoint-prompt" aria-live="polite"></div>
                 </div>
+                <p id="coursePlaybackStatus" class="course-playback-status" role="status" aria-live="polite"></p>
                 <p id="currentChapterTitle" class="chapter-caption" aria-live="polite">No chapter or slide title available at this time.</p>
                 <div class="row-actions compatible-audio-row">
                     <span id="audioOptionsLabel">Audio</span>
@@ -449,6 +462,15 @@
                     </button>
                     <button class="tab-btn" data-tab="slides">
                         <i class="fas fa-file-alt"></i> Slide Content
+                    </button>
+                    <button id="videoSummaryNavBtn" class="tab-btn" data-tab="video-summary" title="Video summary">
+                        <i class="fas fa-video"></i> Summary
+                    </button>
+                    <button class="tab-btn" data-tab="quiz-generator" title="Generate and save timestamped lecture questions">
+                        <i class="fas fa-question-circle"></i> Quiz Generator
+                    </button>
+                    <button class="tab-btn" data-tab="ai-slide-generator" title="Generate an editable slide deck from this video">
+                        <i class="fas fa-images"></i> AI Slides
                     </button>
                     <button class="pane-minimize" type="button" data-pane="panel" title="Minimize the side panel" aria-label="Minimize the side panel"><i class="fas fa-window-minimize"></i></button>
                 </div>
@@ -699,11 +721,6 @@
                     </div>
                     
                     <div class="tab-pane" id="chapters-tab">
-                        <details id="videoSummaryPanel" class="video-summary-panel" hidden>
-                            <summary id="videoSummaryHeading">Video summary</summary>
-                            <p id="videoSummaryText" dir="auto" tabindex="0" aria-label="Whole-video summary"></p>
-                        </details>
-                        <p id="videoSummaryStatus" class="video-summary-status" role="status" aria-live="polite" hidden></p>
                         <div class="controls-bar chapter-controls">
                             <button id="generateSummaryBtn" class="btn btn-accent" disabled>
                                 <i class="fas fa-magic"></i> Generate chapters
@@ -1085,6 +1102,123 @@
                             </div>
                         </div>
                     </div>
+                    <div class="tab-pane" id="video-summary-tab">
+                        <div class="controls-bar video-summary-controls">
+                            <button id="generateVideoSummaryTabBtn" class="btn btn-accent" type="button" disabled>Generate video summary</button>
+                            <p>Summarize the open transcript, then create a short video from the overview, chapter summaries, and detected slides.</p>
+                        </div>
+                        <details id="videoSummaryPanel" class="video-summary-panel" hidden>
+                            <summary id="videoSummaryHeading">Video summary</summary>
+                            <p id="videoSummaryText" dir="auto" tabindex="0" aria-label="Whole-video summary"></p>
+                            <div class="video-summary-actions">
+                                <button id="generateSummaryVideoBtn" class="btn btn-secondary btn-action" type="button" disabled>Generate short video</button>
+                                <a id="downloadSummaryVideoLink" class="btn btn-secondary btn-action" hidden download>Download MP4</a>
+                            </div>
+                            <small class="video-summary-video-help">Creates a silent, captioned video using this overview, saved chapter summaries, and detected slide images.</small>
+                            <video id="videoSummaryPreview" controls playsinline preload="metadata" hidden></video>
+                        </details>
+                        <section class="ai-summary-controls" aria-labelledby="aiSummaryHeading">
+                            <h3 id="aiSummaryHeading">Teacher-style AI narration</h3>
+                            <p>An AI voice explains the lecture concepts in a warm, measured teaching style, with transitions and examples where useful.</p>
+                            <label class="ai-summary-consent">
+                                <input id="aiSummaryExternalConsent" type="checkbox">
+                                I agree to send lecture text to Groq and narration text to Microsoft Edge TTS.
+                            </label>
+                            <button id="generateAiSummaryVideoBtn" class="btn btn-secondary btn-action" type="button" disabled>
+                                Generate teacher-style narrated video
+                            </button>
+                        </section>
+                        <section id="aiSummaryResult" class="ai-summary-result" hidden>
+                            <h3 id="aiSummaryTitle"></h3>
+                            <video id="aiSummaryPreview" controls playsinline preload="metadata"></video>
+                            <div class="video-summary-actions">
+                                <a id="downloadAiSummaryVideoLink" class="btn btn-secondary btn-action" hidden download>Download MP4</a>
+                                <a id="downloadAiSummaryManifest" class="btn btn-secondary btn-action" hidden download>Download slides manifest</a>
+                            </div>
+                            <details id="aiSummaryManifestPanel" class="ai-summary-manifest" hidden>
+                                <summary>Interactive slides and timings</summary>
+                                <div id="aiSummarySlideList" class="ai-summary-slide-list"></div>
+                            </details>
+                        </section>
+                        <p id="videoSummaryStatus" class="video-summary-status" role="status" aria-live="polite" hidden></p>
+                    </div>
+                    <div class="tab-pane" id="quiz-generator-tab">
+                        <section class="quiz-generator-panel" aria-labelledby="quizGeneratorHeading">
+                            <h2 id="quizGeneratorHeading">AI Quiz Generator</h2>
+                            <p>Generate evidence-backed questions from the open transcript and slide text. Questions are saved per video and linked to their lecture timestamps.</p>
+                            <form id="quizGeneratorForm">
+                                <div class="quiz-generator-fields">
+                                    <label for="quizQuestionCount">Number of questions
+                                        <input id="quizQuestionCount" type="number" min="1" max="30" value="10" required>
+                                    </label>
+                                    <label for="quizDifficulty">Difficulty
+                                        <select id="quizDifficulty">
+                                            <option value="easy">Easy</option>
+                                            <option value="medium" selected>Medium</option>
+                                            <option value="hard">Hard</option>
+                                        </select>
+                                    </label>
+                                    <label for="quizLanguage">Language
+                                        <select id="quizLanguage">
+                                            <option value="en" selected>English</option>
+                                            <option value="ar">Arabic</option>
+                                        </select>
+                                    </label>
+                                </div>
+                                <fieldset class="quiz-generator-types">
+                                    <legend>Question types</legend>
+                                    <label><input type="checkbox" name="quizQuestionType" value="mcq" checked> Multiple choice</label>
+                                    <label><input type="checkbox" name="quizQuestionType" value="true_false"> True / false</label>
+                                    <label><input type="checkbox" name="quizQuestionType" value="short_answer"> Short answer</label>
+                                </fieldset>
+                                <div class="quiz-generator-chapters">
+                                    <span id="quizChapterScopeLabel">Chapter scope</span>
+                                    <details class="quiz-generator-chapter-picker" aria-labelledby="quizChapterScopeLabel">
+                                        <summary id="quizChapterSummary">All chapters</summary>
+                                        <div id="quizChapterOptions" class="quiz-generator-chapter-options" role="group" aria-label="Select chapters"></div>
+                                    </details>
+                                    <small id="quizChapterScopeHelp">Choose one or more chapters. Leave all unchecked to use the whole lecture.</small>
+                                </div>
+                                <button id="quizGenerateBtn" class="btn btn-accent" type="submit" disabled>Generate quiz</button>
+                            </form>
+                            <p id="quizGeneratorStatus" class="quiz-generator-status" role="status" aria-live="polite"></p>
+                            <div id="quizGeneratorResult" class="quiz-generator-result"></div>
+                        </section>
+                    </div>
+                    <div class="tab-pane" id="ai-slide-generator-tab">
+                        <section class="ai-slide-generator-panel" aria-labelledby="aiSlideGeneratorHeading">
+                            <h2 id="aiSlideGeneratorHeading">AI Slide Generator</h2>
+                            <p>Create a PDF slide deck from the open video’s transcript, chapters, and slide text. Detected video frames can be included as visuals.</p>
+                            <form id="aiSlideGeneratorForm">
+                                <div class="ai-slide-generator-fields">
+                                    <label for="aiSlideCount">Number of slides
+                                        <input id="aiSlideCount" type="number" min="4" max="20" value="8" required>
+                                    </label>
+                                    <label for="aiSlideLanguage">Slide language
+                                        <select id="aiSlideLanguage">
+                                            <option value="auto" selected>Match the lecture</option>
+                                            <option value="en">English</option>
+                                            <option value="ar">Arabic</option>
+                                        </select>
+                                    </label>
+                                </div>
+                                <label class="ai-slide-generator-checkbox">
+                                    <input id="aiSlideIncludeFrames" type="checkbox" checked>
+                                    Include detected video frames as slide visuals
+                                </label>
+                                <label class="ai-slide-generator-consent">
+                                    <input id="aiSlideExternalConsent" type="checkbox">
+                                    I agree to send the transcript, chapter summaries, and slide text to the configured AI provider.
+                                </label>
+                                <button id="aiSlideGenerateBtn" class="btn btn-accent" type="submit" disabled>Generate slide deck</button>
+                            </form>
+                            <p id="aiSlideGeneratorStatus" class="ai-slide-generator-status" role="status" aria-live="polite"></p>
+                            <div id="aiSlideGeneratorResult" class="ai-slide-generator-result"></div>
+                            <div class="ai-slide-generator-downloads">
+                                <a id="aiSlidePdfDownload" class="btn btn-secondary btn-action" hidden download>Download PDF</a>
+                            </div>
+                        </section>
+                    </div>
                 </div>
             </div>
         </div>
@@ -1223,8 +1357,8 @@
             <button id="mindmapDiagramBtn" class="btn btn-secondary" type="button" aria-pressed="true">Diagram</button>
             <button id="mindmapFullBtn" class="btn btn-secondary" type="button" aria-pressed="false">Outline</button>
             <button id="mindmapRevisionBtn" class="btn btn-secondary" type="button" aria-pressed="false">Revision view</button>
-            <label><input id="mindmapUseLlm" type="checkbox" checked> Use local AI to explain (Ollama)</label>
-            <label><input id="mindmapCloud" type="checkbox" checked> Cloud fallback (Groq) if the local model is unavailable — sends lecture text to the cloud</label>
+            <label><input id="mindmapUseLlm" type="checkbox" checked> Use AI explanations</label>
+            <label><input id="mindmapCloud" type="checkbox"> Use Groq AI (sends lecture text to Groq)</label>
         </div>
         <small id="mindmapStatus" role="status" aria-live="polite"></small>
         <div id="mindmapBody" class="mindmap-body"></div>
@@ -1236,14 +1370,14 @@
                 <h2 id="tutorHeading">AI Tutor</h2>
                 <button class="dialog-close" type="submit" aria-label="Close tutor">&times;</button>
             </div>
-            <small>Local-first lecture tutor. Local Ollama is used before any optional cloud fallback.</small>
+            <small>Groq AI is optional. Your question and matching lecture excerpts are sent only when you opt in below.</small>
             <div id="tutorChat" style="max-height: 280px; overflow-y: auto; border: 1px solid #dfe3f0; border-radius: 8px; padding: 12px; margin: 16px 0; background: rgba(255,255,255,0.04);"></div>
             <label for="tutorInput">Ask about this lecture</label>
             <textarea id="tutorInput" rows="3" placeholder="Example: Explain the main idea of the lecture and summarize the key definitions."></textarea>
             <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px;">
                 <button id="tutorSendBtn" class="btn btn-primary" type="button">Ask</button>
                 <button id="tutorVoiceBtn" class="btn btn-secondary" type="button">Use microphone</button>
-                <label style="display:flex; align-items:center; gap:6px; font-size: 0.9em;" title="Your question and the matching lecture excerpts are sent to Groq only when the local model is unavailable."><input id="tutorFallback" type="checkbox" checked>Cloud fallback (Groq)</label>
+                <label style="display:flex; align-items:center; gap:6px; font-size: 0.9em;" title="Your question and matching lecture excerpts are sent to Groq when you opt in."><input id="tutorFallback" type="checkbox">Use Groq AI</label>
             </div>
             <small id="tutorStatus" role="status" aria-live="polite"></small>
         </form>
@@ -1253,7 +1387,7 @@
     <script src="/static/js/popup-placement.js?v=slide-downloads-20261007"></script>
     <script src="/static/js/layout-resize.js?v=slide-downloads-20261007"></script>
     <script src="/static/js/mindmap.js"></script>
-    <script type="module" src="/static/js/index.js?v=slide-downloads-20261007"></script>
+    <script type="module" src="/static/js/index.js?v=course-lecture-workspace-v2"></script>
     <script>
     document.getElementById('videoPlayer').addEventListener('click', function() {
         if (this.paused) {

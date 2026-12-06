@@ -49,15 +49,30 @@ class TutorBehaviorTests(unittest.TestCase):
 
     def test_local_only_mode_blocks_cloud_fallback(self):
         with patch.dict(os.environ, {"TUTOR_LOCAL_ONLY": "true", "GROQ_API_KEY": "secret"}, clear=False):
-            result = tutor._build_lecture_answer(
-                "What is the definition of the objective?",
-                [],
-                [],
-                allow_cloud_fallback=True,
-            )
+            with patch.object(tutor, "_call_groq") as groq:
+                result = tutor._build_lecture_answer(
+                    "What is the definition of the objective?",
+                    [],
+                    [],
+                    allow_cloud_fallback=True,
+                )
 
+        groq.assert_not_called()
         self.assertFalse(result["used_cloud_fallback"])
-        self.assertIn("Cloud fallback is disabled", result["cloud_fallback_notice"])
+        self.assertIn("Groq AI is disabled", result["cloud_fallback_notice"])
+
+    def test_groq_is_called_only_after_explicit_consent(self):
+        evidence = [{"text": "Gradient descent minimizes loss.", "start": 10, "score": 1.0}]
+        with patch.object(tutor, "_call_groq", return_value="AI answer") as groq:
+            without_consent = tutor._build_lecture_answer("Explain it", evidence, [])
+            groq.assert_not_called()
+            with patch.dict(os.environ, {"TUTOR_LOCAL_ONLY": "false"}, clear=False):
+                with_consent = tutor._build_lecture_answer("Explain it", evidence, [], allow_cloud_fallback=True)
+
+        self.assertFalse(without_consent["used_cloud_fallback"])
+        self.assertEqual(with_consent["answer"], "AI answer")
+        self.assertTrue(with_consent["used_cloud_fallback"])
+        groq.assert_called_once()
 
     def test_external_sources_are_distinct_from_lecture_evidence(self):
         class FakeResponse:

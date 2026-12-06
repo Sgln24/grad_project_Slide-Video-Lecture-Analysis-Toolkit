@@ -1,3 +1,6 @@
+import { attachCheckpointQuestions } from './course-lecture-playback.js';
+import { lmsApi } from './lms-api.js';
+
 const $ = (selector, root = document) => root.querySelector(selector);
 const content = $('#content');
 const notice = $('#notice');
@@ -5,12 +8,14 @@ let user = null;
 let activeCourse = null;
 let activeLecture = null;
 let quizQuestions = [];
+let quizLectures = [];
 let authSetup = false;
 let editingQuizId = null;
 let suggestionsNeedReview = false;
 let suggestionsReviewed = false;
 let suggestionStatus = '';
-let activeVideoCleanup = null;
+let activePreviewVideo = null;
+let activePreviewController = null;
 
 function escapeHtml(value) {
     return String(value ?? '').replace(/[&<>"']/g, (character) => ({
@@ -18,16 +23,7 @@ function escapeHtml(value) {
     })[character]);
 }
 
-async function api(path, options = {}) {
-    const response = await fetch(`/api/lms${path}`, {
-        credentials: 'same-origin',
-        ...options,
-        headers: { ...(options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }), ...options.headers }
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.detail || data.error || `Request failed (${response.status})`);
-    return data;
-}
+const api = lmsApi;
 
 function message(text, type = 'success') {
     notice.textContent = text;
@@ -131,6 +127,15 @@ const pageHead = (title, description, action = '') =>
     `<div class="page-heading"><div><h2>${title}</h2><p>${description}</p></div>${action}</div>`;
 const empty = (title, description) =>
     `<div class="empty-state"><b>${title}</b>${description}</div>`;
+const aiToolsPanel = () => `
+    <section class="panel ai-tools-panel" aria-labelledby="aiToolsHeading">
+        <div class="panel-header"><h3 id="aiToolsHeading">AI tools</h3></div>
+        <div class="ai-tool-grid">
+            <a class="ai-tool-link" href="/workspace"><b>Lecture tools</b><small>Analyze lectures, transcripts and slides</small></a>
+            <a class="ai-tool-link" href="/fusion"><b>Lecture Fusion</b><small>Combine lecture and document sources</small></a>
+            <a class="ai-tool-link" href="/resource-finder"><b>Resource Finder</b><small>Discover learning resources by topic</small></a>
+        </div>
+    </section>`;
 
 async function renderDashboard() {
     setHeading(user.role === 'instructor' ? 'Overview' : 'My learning');
@@ -153,6 +158,7 @@ async function renderDashboard() {
             <button class="quick-action" data-action="add-lecture"><span class="quick-icon">▷</span><b>Add a lecture</b><small>Upload video or paste YouTube link</small></button>
             <button class="quick-action" data-action="create-quiz"><span class="quick-icon">▤</span><b>Create a quiz</b><small>Build a knowledge check</small></button>
         </div>
+        ${aiToolsPanel()}
         <div class="dashboard-grid">
             <section class="panel"><div class="panel-header"><h3>Recent activity</h3><button class="text-link" data-page="courses">View courses</button></div>
                 <div class="activity-list">${data.activity.length ? data.activity.map(item =>
@@ -182,6 +188,7 @@ function renderStudentDashboard(data) {
             ['Enrolled courses', data.counts.courses], ['Quiz submissions', data.counts.submissions],
             ['Graded quizzes', data.counts.graded], ['Learning activity', '—']
         ].map(([label, value]) => `<article class="stat-card"><div class="stat-top">${label}<span class="stat-icon">◈</span></div><div class="stat-value">${value}</div><div class="stat-note">${label === 'Learning activity' ? 'Not tracked yet' : 'From your enrolled courses'}</div></article>`).join('')}</div>
+        ${aiToolsPanel()}
         <div class="row"><h3 class="section-title">My courses</h3><button class="button" data-browse-public>Browse public courses</button></div>
         ${courseCards(data.courses)}`;
     content.onclick = handleDashboardAction;
@@ -416,6 +423,7 @@ async function handleCourseAction(event, data) {
 }
 
 async function manageLectureCheckpoints(lectureId, editing = null) {
+    stopVideoTracking();
     try {
         const [{ title }, { checkpoints }] = await Promise.all([
             api(`/lectures/${lectureId}`), api(`/lectures/${lectureId}/checkpoints`)
@@ -428,11 +436,30 @@ async function manageLectureCheckpoints(lectureId, editing = null) {
                 <div class="field"><label>Prompt</label><textarea name="prompt" maxlength="2000" required></textarea></div>
                 <div class="field"><label>Options (one per line; ignored for true/false)</label><textarea name="options" placeholder="First option&#10;Second option"></textarea></div>
                 <div class="field"><label>Correct answer</label><input name="answer" required></div>
+                <label class="choice-row"><input name="allow_skip" type="checkbox"> Students may skip without answering</label>
                 <div class="row"><button class="button primary">Save question</button><button type="button" class="button" data-back-course>Back to course</button></div>
             </form></section>
-            <section class="detail-card"><h3>Existing checkpoints</h3>${checkpoints.map(item => `<div class="lecture-row"><div><b>${Math.floor(item.position_seconds)}s · ${escapeHtml(item.prompt)}</b><small>${escapeHtml(item.kind)} · answer: ${escapeHtml(item.answer)}</small></div>
-                <div class="row"><button class="button small" data-edit-checkpoint="${item.id}">Edit</button><button class="button small danger" data-delete-checkpoint="${item.id}">Delete</button></div></div>`).join('') || empty('No questions yet', 'Add a checkpoint to collect an in-video response.')}</section>`;
+            <section class="detail-card"><h3>Preview as student</h3>
+                <p class="muted small">Select Preview beside a question to test the pause and response flow. Preview responses are not saved.</p>
+                <video id="checkpointPreviewVideo" controls preload="metadata" class="checkpoint-preview-video" src="/api/lms/lectures/${encodeURIComponent(lectureId)}/video"></video>
+                <div id="checkpointPreviewPrompt" class="course-checkpoint-prompt" aria-live="polite"></div>
+            </section>
+            <section class="detail-card"><h3>Existing checkpoints</h3>${checkpoints.map(item => `<div class="lecture-row"><div><b>${Math.floor(item.position_seconds)}s · ${escapeHtml(item.prompt)}</b><small>${escapeHtml(item.kind)} · ${item.allow_skip ? 'skippable' : 'required'}${item.quiz_question_id ? ' · managed in quiz editor' : ` · answer: ${escapeHtml(item.answer)}`}</small></div>
+                    <div class="row"><button class="button small" data-preview-checkpoint="${item.id}">Preview</button>${item.quiz_question_id ? '' : `<button class="button small" data-edit-checkpoint="${item.id}">Edit</button><button class="button small danger" data-delete-checkpoint="${item.id}">Delete</button>`}</div></div>`).join('') || empty('No questions yet', 'Add a checkpoint to collect an in-video response.')}</section>`;
         const form = $('#checkpointForm');
+        const previewVideo = $('#checkpointPreviewVideo');
+        activePreviewVideo = previewVideo;
+        const previewController = attachCheckpointQuestions({
+            video: previewVideo,
+            lectureId,
+            checkpoints,
+            tracker: null,
+            prompt: $('#checkpointPreviewPrompt'),
+            request: api,
+            preview: true,
+            notify: message,
+        });
+        activePreviewController = previewController;
         if (editing) {
             form.elements.checkpoint_id.value = editing.id;
             form.elements.position_seconds.value = editing.position_seconds;
@@ -440,6 +467,7 @@ async function manageLectureCheckpoints(lectureId, editing = null) {
             form.elements.prompt.value = editing.prompt;
             form.elements.options.value = editing.options.join('\n');
             form.elements.answer.value = editing.answer;
+            form.elements.allow_skip.checked = editing.allow_skip;
         }
         form.onsubmit = async event => {
             event.preventDefault();
@@ -449,7 +477,11 @@ async function manageLectureCheckpoints(lectureId, editing = null) {
                 String(values.get('options')).split('\n').map(option => option.trim()).filter(Boolean);
             const payload = {
                 position_seconds: Number(values.get('position_seconds')),
-                kind, prompt: values.get('prompt'), options, answer: values.get('answer')
+                kind,
+                prompt: values.get('prompt'),
+                options,
+                answer: values.get('answer'),
+                allow_skip: values.get('allow_skip') === 'on',
             };
             const checkpointId = values.get('checkpoint_id');
             try {
@@ -462,6 +494,8 @@ async function manageLectureCheckpoints(lectureId, editing = null) {
         };
         content.onclick = async event => {
             if (event.target.closest('[data-back-course]')) return openCourse(activeCourse);
+            const preview = event.target.closest('[data-preview-checkpoint]');
+            if (preview) return previewController.show(preview.dataset.previewCheckpoint);
             const edit = event.target.closest('[data-edit-checkpoint]');
             if (edit) return manageLectureCheckpoints(lectureId, checkpoints.find(item => item.id === edit.dataset.editCheckpoint));
             const remove = event.target.closest('[data-delete-checkpoint]');
@@ -588,13 +622,17 @@ async function reviewLecture(lectureId) {
     } catch (error) { message(error.message, 'error'); }
 }
 
-function showQuizForm() {
+async function showQuizForm() {
+    try {
+    const { lectures } = await api(`/courses/${activeCourse}`);
+    quizLectures = lectures.filter(lecture => lecture.video_id);
     editingQuizId = null;
     suggestionsNeedReview = false;
     suggestionsReviewed = false;
     suggestionStatus = '';
-    quizQuestions = [{ prompt: '', kind: 'multiple_choice', options: ['Option A', 'Option B', 'Option C', 'Option D'], answer: 'Option A', points: 1 }];
+    quizQuestions = [{ prompt: '', kind: 'multiple_choice', options: ['Option A', 'Option B', 'Option C', 'Option D'], answer: 'Option A', points: 1, allow_skip: true }];
     renderQuizForm();
+    } catch (error) { message(error.message, 'error'); }
 }
 
 function renderQuizForm(existingTitle = '', dueAt = '', timeLimit = '', attemptLimit = 1) {
@@ -616,7 +654,7 @@ function renderQuizForm(existingTitle = '', dueAt = '', timeLimit = '', attemptL
         const remove = event.target.closest('[data-remove-question]');
         if (remove && quizQuestions.length > 1) { quizQuestions.splice(Number(remove.dataset.removeQuestion), 1); renderQuizForm(existingTitle, dueAt, timeLimit, attemptLimit); }
     };
-    $('#addQuestion').onclick = () => { quizQuestions.push({ prompt: '', kind: 'multiple_choice', options: ['Option A', 'Option B'], answer: 'Option A', points: 1 }); renderQuizForm(existingTitle, dueAt, timeLimit, attemptLimit); };
+    $('#addQuestion').onclick = () => { quizQuestions.push({ prompt: '', kind: 'multiple_choice', options: ['Option A', 'Option B'], answer: 'Option A', points: 1, allow_skip: true }); renderQuizForm(existingTitle, dueAt, timeLimit, attemptLimit); };
     $('#suggestQuestions').onclick = suggestQuestions;
     $('#confirmSuggestions')?.addEventListener('click', () => {
         suggestionsNeedReview = false;
@@ -657,6 +695,9 @@ function renderQuizForm(existingTitle = '', dueAt = '', timeLimit = '', attemptL
 function questionEditor(question, index) {
     const options = question.kind === 'true_false' ? ['True', 'False'] : (question.options || []);
     const subjective = ['short_answer', 'essay'].includes(question.kind);
+    const lectureOptions = quizLectures.map(lecture =>
+        `<option value="${escapeHtml(lecture.id)}" ${lecture.id === question.lecture_id ? 'selected' : ''}>${escapeHtml(lecture.title)}</option>`
+    ).join('');
     return `<div class="question-card"><div class="panel-header"><b>Question ${index + 1}</b>${quizQuestions.length > 1 ? `<button class="button small danger" type="button" data-remove-question="${index}">Remove</button>` : ''}</div>
         <div class="field"><label>Question</label><input data-question="${index}" data-key="prompt" value="${escapeHtml(question.prompt)}" required></div>
         <div class="form-grid"><div class="field"><label>Question type</label><select data-question="${index}" data-key="kind">
@@ -667,7 +708,11 @@ function questionEditor(question, index) {
             <div class="field"><label>Marks</label><input data-question="${index}" data-key="points" type="number" min="0.1" max="1000" step="0.1" value="${question.points}"></div></div>
         ${subjective ? '<p class="muted small">Students provide a text response. The answer will be marked pending until an instructor grades it.</p>' : ''}
         ${question.kind === 'multiple_choice' ? `<div class="field"><label>Answer options (one per line)</label><textarea data-question="${index}" data-key="options">${escapeHtml(options.join('\n'))}</textarea></div>` : ''}
-        ${subjective ? '' : `<div class="field"><label>Correct answer</label><select data-question="${index}" data-key="answer">${options.map(option => `<option ${option === question.answer ? 'selected' : ''}>${escapeHtml(option)}</option>`).join('')}</select></div>`}</div>`;
+        ${subjective ? '' : `<div class="field"><label>Correct answer</label><select data-question="${index}" data-key="answer">${options.map(option => `<option ${option === question.answer ? 'selected' : ''}>${escapeHtml(option)}</option>`).join('')}</select></div>
+        ${quizLectures.length ? `<div class="form-grid"><div class="field"><label>Show during video</label><select data-question="${index}" data-key="lecture_id"><option value="">Not an in-video question</option>${lectureOptions}</select></div>
+            <div class="field"><label>Pause at (seconds)</label><input data-question="${index}" data-key="position_seconds" type="number" min="0" max="86400" step="0.1" value="${escapeHtml(question.position_seconds ?? '')}" ${question.lecture_id ? 'required' : 'disabled'}></div></div>
+            <label class="choice-row"><input data-question="${index}" data-key="allow_skip" type="checkbox" ${question.allow_skip !== false ? 'checked' : ''}> Students may skip this question without answering</label>
+            <p class="muted small">Leave the lecture unset to keep this as a regular quiz question. Required questions pause playback until answered.</p>` : ''}`}</div>`;
 }
 
 function updateQuestion(event) {
@@ -686,6 +731,9 @@ function updateQuestion(event) {
         if (['short_answer', 'essay'].includes(input.value)) {
             quizQuestions[index].options = [];
             delete quizQuestions[index].answer;
+            delete quizQuestions[index].lecture_id;
+            delete quizQuestions[index].position_seconds;
+            quizQuestions[index].allow_skip = true;
         } else if (input.value === 'true_false') quizQuestions[index].options = ['True', 'False'];
         else if (!quizQuestions[index].options || quizQuestions[index].options.length < 2) quizQuestions[index].options = ['Option A', 'Option B'];
         if (!['short_answer', 'essay'].includes(input.value)) {
@@ -693,6 +741,21 @@ function updateQuestion(event) {
         }
         renderQuizForm($('#quizForm').elements.title.value, $('#quizForm').elements.due_at.value,
             $('#quizForm').elements.time_limit_minutes.value, Number($('#quizForm').elements.attempt_limit.value));
+    } else if (key === 'allow_skip') {
+        quizQuestions[index][key] = input.checked;
+    } else if (key === 'position_seconds') {
+        quizQuestions[index][key] = input.value === '' ? null : Number(input.value);
+    } else if (key === 'lecture_id') {
+        quizQuestions[index][key] = input.value;
+        const timestamp = input.closest('.question-card').querySelector('[data-key="position_seconds"]');
+        if (timestamp) {
+            timestamp.required = Boolean(input.value);
+            timestamp.disabled = !input.value;
+            if (!input.value) {
+                timestamp.value = '';
+                quizQuestions[index].position_seconds = null;
+            }
+        }
     } else {
         quizQuestions[index][key] = key === 'points' ? Number(input.value) : input.value;
     }
@@ -822,169 +885,18 @@ async function enrollFromStudents() {
     } catch (error) { message(error.message, 'error'); }
 }
 
-async function openStudentLecture(lectureId) {
-    stopVideoTracking();
-    try {
-        const lecture = await api(`/lectures/${lectureId}`);
-        const checkpoints = lecture.video_id
-            ? (await api(`/lectures/${lectureId}/checkpoints`)).checkpoints : [];
-        const transcript = lecture.content?.transcript || [];
-        const chapters = lecture.content?.chapters || [];
-        content.innerHTML = `${pageHead(escapeHtml(lecture.title), 'Course lecture')}
-            <section class="detail-card">${lecture.video_id ? `<video controls preload="metadata" style="width:100%;max-height:420px;border-radius:9px;background:#101828" src="/api/lms/lectures/${lecture.id}/video"></video><p class="muted small" id="videoTrackingStatus" role="status">Playback progress is recorded for course analytics. It is approximate and does not indicate attention.</p>` : ''}
-            <div id="checkpointPrompt" aria-live="polite"></div>
-            ${lecture.content?.summary ? `<h3 class="section-title">Summary</h3><p>${escapeHtml(lecture.content.summary)}</p>` : ''}
-            ${chapters.length ? `<h3 class="section-title">Chapters</h3>${chapters.map(chapter => `<div class="lecture-row"><b>${escapeHtml(chapter.timestamp || '')} · ${escapeHtml(chapter.title || '')}</b><span>${escapeHtml(chapter.summary || '')}</span></div>`).join('')}` : ''}
-            ${transcript.length ? `<h3 class="section-title">Transcript</h3><div class="transcript-preview">${transcript.map(item => `${escapeHtml(item.start ?? '')}  ${escapeHtml(item.text || '')}`).join('\n')}</div>` : empty('Transcript not ready', 'Your instructor will publish reviewed lecture content here.')}
-            <button class="button" data-back-course>Back to course</button></section>`;
-        const video = $('video', content);
-        if (video) {
-            const tracker = trackLectureVideo(video, lecture.id);
-            attachCheckpointQuestions(video, lecture.id, checkpoints, tracker);
-        }
-        $('[data-back-course]').onclick = () => openCourse(activeCourse);
-    } catch (error) { message(error.message, 'error'); }
-}
-
-function trackLectureVideo(video, lectureId) {
-    const bytes = new Uint8Array(16);
-    crypto.getRandomValues(bytes);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    const hex = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
-    const sessionId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-    const status = $('#videoTrackingStatus');
-    let played = false;
-    let seeking = false;
-    let lastProgressSentAt = 0;
-    let eventChain = Promise.resolve();
-    const controller = new AbortController();
-    const options = { signal: controller.signal };
-    const send = (eventType, checkpointId = null) => {
-        const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null;
-        const position = Number.isFinite(video.currentTime) ? video.currentTime : 0;
-        eventChain = eventChain.then(() => api(`/lectures/${lectureId}/video-events`, {
-            method: 'POST',
-            keepalive: eventType === 'interrupted',
-            body: JSON.stringify({
-                session_id: sessionId, event_type: eventType, position_seconds: position,
-                duration_seconds: duration, ...(checkpointId ? { checkpoint_id: checkpointId } : {})
-            })
-        })).then(() => {
-            if (status) status.textContent = 'Playback progress saved. This is approximate activity, not a measure of attention.';
-        }).catch(error => {
-            if (status) status.textContent = `Playback tracking could not be saved: ${error.message}`;
-        });
-        return eventChain;
-    };
-    const sendProgress = () => {
-        if (played && !seeking) {
-            lastProgressSentAt = Date.now();
-            return send('progress');
-        }
-    };
-    send('access');
-    video.addEventListener('play', () => {
-        send(played ? 'resume' : 'play');
-        played = true;
-    }, options);
-    video.addEventListener('pause', () => {
-        if (!video.ended) {
-            sendProgress();
-            send('pause');
-        }
-    }, options);
-    video.addEventListener('seeking', () => { seeking = true; }, options);
-    video.addEventListener('seeked', () => {
-        seeking = false;
-        send('seek');
-    }, options);
-    video.addEventListener('timeupdate', () => {
-        const now = Date.now();
-        if (!video.paused && !seeking && now - lastProgressSentAt >= 10000) {
-            sendProgress();
-        }
-    }, options);
-    video.addEventListener('ended', () => {
-        sendProgress();
-        send('ended');
-    }, options);
-    document.addEventListener('visibilitychange', () => {
-        if (document.hidden && !video.paused) {
-            sendProgress();
-            send('interrupted');
-        }
-        else if (!document.hidden && !video.paused) send('resume');
-    }, options);
-    window.addEventListener('pagehide', () => {
-        if (!video.paused && !video.ended) {
-            sendProgress();
-            send('interrupted');
-        }
-    }, { once: true, signal: controller.signal });
-    activeVideoCleanup = () => {
-        if (!video.paused && !video.ended) {
-            sendProgress();
-            send('interrupted');
-        }
-        controller.abort();
-    };
-    return { recordCheckpoint: checkpointId => send('checkpoint', checkpointId) };
-}
-
-function attachCheckpointQuestions(video, lectureId, checkpoints, tracker) {
-    const prompt = $('#checkpointPrompt');
-    const answered = new Set(checkpoints.filter(item => item.response).map(item => item.id));
-    let active = null;
-    video.addEventListener('timeupdate', () => {
-        if (active) return;
-        const checkpoint = checkpoints.find(item =>
-            !answered.has(item.id) && video.currentTime >= item.position_seconds
-        );
-        if (!checkpoint) return;
-        active = checkpoint.id;
-        tracker.recordCheckpoint(checkpoint.id);
-        video.pause();
-        prompt.innerHTML = `<section class="detail-card" role="group" aria-labelledby="checkpointTitle">
-            <h3 id="checkpointTitle">Quick question · ${Math.floor(checkpoint.position_seconds)}s</h3>
-            <p>${escapeHtml(checkpoint.prompt)}</p>
-            <form id="checkpointResponse"><fieldset><legend>Choose one answer</legend>
-            ${checkpoint.options.map((option, index) => `<label class="choice-row"><input type="radio" name="answer" value="${escapeHtml(option)}" required>${escapeHtml(option)}</label>`).join('')}
-            </fieldset><button class="button primary">Submit response</button></form></section>`;
-        $('#checkpointResponse').onsubmit = async event => {
-            event.preventDefault();
-            const answer = new FormData(event.currentTarget).get('answer');
-            const submit = $('button', event.currentTarget);
-            submit.disabled = true;
-            try {
-                const result = await api(`/lectures/${lectureId}/checkpoints/${checkpoint.id}/responses`, {
-                    method: 'POST', body: JSON.stringify({ answer })
-                });
-                answered.add(checkpoint.id);
-                prompt.innerHTML = `<section class="detail-card" role="status">
-                    <p>${result.is_correct ? 'Correct response.' : 'Response recorded; review this concept if needed.'}</p>
-                    <p class="muted small">Your answer is stored for course learning analytics.</p>
-                    <button class="button" id="continueVideo">Continue video</button></section>`;
-                $('#continueVideo').onclick = () => {
-                    prompt.innerHTML = '';
-                    active = null;
-                    video.play().catch(error => {
-                        const status = $('#videoTrackingStatus');
-                        if (status) status.textContent = `Video could not resume: ${error.message}`;
-                    });
-                };
-            } catch (error) {
-                submit.disabled = false;
-                message(error.message, 'error');
-            }
-        };
-    });
+function openStudentLecture(lectureId) {
+    window.location.assign(`/workspace?lms_lecture_id=${encodeURIComponent(lectureId)}`);
 }
 
 function stopVideoTracking() {
-    if (activeVideoCleanup) {
-        activeVideoCleanup();
-        activeVideoCleanup = null;
+    activePreviewController?.dispose();
+    activePreviewController = null;
+    if (activePreviewVideo) {
+        activePreviewVideo.pause();
+        activePreviewVideo.removeAttribute('src');
+        activePreviewVideo.load();
+        activePreviewVideo = null;
     }
 }
 
@@ -1229,7 +1141,10 @@ async function loadAnalytics() {
 }
 
 async function editQuiz(quizId) {
-    const { quiz, questions } = await api(`/quizzes/${quizId}`);
+    const [{ quiz, questions }, course] = await Promise.all([
+        api(`/quizzes/${quizId}`), api(`/courses/${activeCourse}`)
+    ]);
+    quizLectures = course.lectures.filter(lecture => lecture.video_id);
     quizQuestions = questions.map(({ id, answer, ...question }) => question);
     editingQuizId = quizId;
     suggestionsNeedReview = false;

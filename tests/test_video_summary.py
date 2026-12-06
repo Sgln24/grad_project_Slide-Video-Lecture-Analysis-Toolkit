@@ -1,4 +1,5 @@
 import ast
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -9,8 +10,10 @@ from unittest import mock
 
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from fastapi.responses import FileResponse
 
 import video_summary
+import summary_video
 
 
 class VideoSummaryTests(unittest.TestCase):
@@ -21,23 +24,30 @@ class VideoSummaryTests(unittest.TestCase):
         patch = mock.patch.object(video_summary, "SUMMARIES_DIR", self.root)
         patch.start()
         self.addCleanup(patch.stop)
+        for name in ("EXPORTS_DIR", "FULLSIZE_IMAGES_DIR", "SCENES_DIR", "SUMMARIES_DIR"):
+            patch = mock.patch.object(summary_video, name, self.root / name.lower())
+            patch.start()
+            self.addCleanup(patch.stop)
         self.processor = SimpleNamespace(generate_video_summary=mock.AsyncMock(return_value={
             "summary": "A short paragraph covering the entire lecture.", "language": "en",
             "provider": "Groq", "model": "test",
         }))
-        names = {"load_video_summary", "generate_video_summary"}
+        names = {"load_video_summary", "generate_video_summary", "render_video_summary", "download_video_summary"}
         tree = ast.parse((Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8"))
         nodes = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name in names]
         for node in nodes:
             node.decorator_list = []
         namespace = {
             "HTTPException": HTTPException, "video_summary": video_summary,
-            "summary_processor": self.processor, "logging": logging,
+            "summary_video": summary_video, "summary_processor": self.processor,
+            "logging": logging, "asyncio": asyncio, "FileResponse": FileResponse,
         }
         exec(compile(ast.Module(body=nodes, type_ignores=[]), "main.py", "exec"), namespace)
         app = FastAPI()
         for name, operation in [("load_video_summary", "load"), ("generate_video_summary", "generate")]:
             app.post(f"/video_summary/{{video_id}}/{operation}")(namespace[name])
+        app.post("/video_summary/{video_id}/render")(namespace["render_video_summary"])
+        app.get("/video_summary/{video_id}/download")(namespace["download_video_summary"])
         self.client = TestClient(app)
         self.body = {"transcript": [{"start": 0, "text": "Opening"}, {"start": 50, "text": "Ending"}],
                      "transcript_language": "en", "model": "groq:test"}
@@ -92,3 +102,27 @@ class VideoSummaryTests(unittest.TestCase):
         response = self.post("load")
         self.assertEqual(response.status_code, 500)
         self.assertIn("Could not read", response.json()["detail"])
+
+    def test_short_video_requires_a_saved_overview_and_returns_a_download(self):
+        response = self.client.post("/video_summary/video/render", json=self.body)
+        self.assertEqual(response.status_code, 400)
+        self.post("generate")
+        generated = summary_video.video_path("video", "a" * 32)
+        generated.parent.mkdir(parents=True)
+        generated.write_bytes(b"mp4")
+        with mock.patch.object(
+            summary_video, "render_video",
+            return_value=(generated, 18),
+        ) as render:
+            response = self.client.post("/video_summary/video/render", json=self.body)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["duration_seconds"], 18)
+        render.assert_called_once_with("video", self.processor.generate_video_summary.return_value["summary"], "en")
+        self.assertEqual(response.json()["video_url"], f"/video_summary/video/download?key={generated.stem}")
+        download = self.client.get(response.json()["video_url"])
+        self.assertEqual(download.status_code, 200)
+        self.assertEqual(download.content, b"mp4")
+
+    def test_short_video_download_rejects_invalid_keys_and_missing_files(self):
+        self.assertEqual(self.client.get("/video_summary/video/download?key=bad").status_code, 404)
+        self.assertEqual(self.client.get(f"/video_summary/video/download?key={'b' * 32}").status_code, 404)

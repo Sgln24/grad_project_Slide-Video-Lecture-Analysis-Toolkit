@@ -2,9 +2,20 @@
 {% set _links = [
     ("/", "Home"),
     ("/instructor", "Learning space"),
-    ("/workspace", "Lecture tools"),
-    ("/fusion", "Lecture Fusion"),
-    ("/resource-finder", "Resource Finder"),
 ] %}
 {% for href, label in _links %}<a class="{{ link_class | default('app-link') }}{% if active == href %} is-active{% endif %}" href="{{ href }}"{% if active == href %} aria-current="page"{% endif %}>{{ label }}</a>
 {% endfor %}
+{% set _ai_tools = [
+    ("/workspace", "Lecture tools", "Analyze lectures, transcripts and slides"),
+    ("/fusion", "Lecture Fusion", "Combine lecture and document sources"),
+    ("/resource-finder", "Resource Finder", "Discover learning resources by topic"),
+] %}
+{% set _ai_tool_paths = ["/fusion", "/resource-finder"] %}
+<details class="nav-dropdown{% if active in _ai_tool_paths %} is-active{% endif %}">
+    <summary class="{{ link_class | default('app-link') }}{% if active in _ai_tool_paths %} is-active{% endif %}">AI tools <span aria-hidden="true">▾</span></summary>
+    <div class="nav-dropdown-menu">
+        {% for href, label, description in _ai_tools %}
+        <a href="{{ href }}"{% if active == href %} aria-current="page"{% endif %}><b>{{ label }}</b><small>{{ description }}</small></a>
+        {% endfor %}
+    </div>
+</details>

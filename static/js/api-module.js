@@ -13,6 +13,8 @@ import { refreshTranscriptVersions } from './transcript-versions.js';
 import { startElapsedTimer, startProcessButton, finishProcessButton } from './progress-time.js';
 import { savedSummaryUrl } from './content-languages.js';
 import { loadProjectCaptionTracks, useVideoCopy, refreshVideoVersions } from './caption-export.js';
+import { lmsApi } from './lms-api.js';
+import { attachCheckpointQuestions, trackLectureVideo } from './course-lecture-playback.js';
 
 // Translate backend transcript_source/active_language fields (set from the
 // persisted "active source" marker) into the state.currentTranscriptSource
@@ -38,6 +40,8 @@ let activeTranscriptAction = null;
 let transcriptBrowsingVideoId = null;
 let transcriptSelectedVideoId = null;
 let transcriptCompletionTimer = null;
+let courseLectureTracker = null;
+let courseCheckpointController = null;
 
 function renderCompactTranscriptProgress(status, startedAt, initiatingButton) {
     const indicator = document.getElementById('transcriptJobStatus');
@@ -950,6 +954,15 @@ function getActiveVideoId() {
  * Resets all video-related states when loading a new video
  */
 function resetVideoStates() {
+    courseCheckpointController?.dispose();
+    courseCheckpointController = null;
+    courseLectureTracker?.stop();
+    courseLectureTracker = null;
+    document.getElementById('courseLectureNotice').hidden = true;
+    document.getElementById('courseLectureSummaryPanel').hidden = true;
+    document.getElementById('courseLectureTitle').textContent = '';
+    document.getElementById('courseLectureSummary').textContent = '';
+    document.getElementById('coursePlaybackStatus').textContent = '';
     finishProcessButton(activeTranscriptAction?.button);
     finishProcessButton(elements.detectScenesBtn);
     activeTranscriptAction = null;
@@ -1466,6 +1479,101 @@ function uploadVideoWithProgress(formData) {
 
 export function announceProjectOpened(videoId, label = '') {
     document.dispatchEvent(new CustomEvent('projectOpened', { detail: { videoId, label: label || '' } }));
+}
+
+export async function openCourseLectureInWorkspace(lectureId) {
+    showError('');
+    showLoading(true);
+    elements.loadingIndicator.querySelector('p').textContent = 'Opening instructor-approved course lecture...';
+    try {
+        const lecture = await lmsApi(`/lectures/${encodeURIComponent(lectureId)}`);
+        if (lecture.status !== 'published' || !lecture.approved_at) {
+            throw new Error('This lecture has not been approved and published by its instructor.');
+        }
+        if (!lecture.video_id) throw new Error('This course lecture does not have a video attached.');
+        const content = lecture.content && typeof lecture.content === 'object' ? lecture.content : {};
+        const transcript = Array.isArray(content.transcript) ? content.transcript : [];
+        const chapters = Array.isArray(content.chapters) ? content.chapters : [];
+        const { checkpoints } = await lmsApi(
+            `/lectures/${encodeURIComponent(lectureId)}/checkpoints`,
+        );
+        const visibleCheckpoints = Array.isArray(checkpoints) ? checkpoints : [];
+
+        resetVideoStates();
+        state.currentVideoId = lecture.video_id;
+        state.currentVideoFilename = lecture.title;
+        state.currentTranscriptSource = 'uploaded';
+        state.currentTranslationLanguage = null;
+        state.currentTranscriptVersionId = null;
+        announceProjectOpened(lecture.video_id, lecture.title);
+
+        const video = elements.videoPlayer;
+        await new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => {
+                cleanup();
+                reject(new Error('The course video did not load in Lecture Tools.'));
+            }, 30000);
+            const cleanup = () => {
+                clearTimeout(timeout);
+                video.removeEventListener('loadedmetadata', loaded);
+                video.removeEventListener('error', failed);
+            };
+            const loaded = () => {
+                cleanup();
+                setupVideoPlayer(video);
+                resolve();
+            };
+            const failed = () => {
+                cleanup();
+                reject(new Error('The course video could not be loaded in Lecture Tools.'));
+            };
+            video.addEventListener('loadedmetadata', loaded, { once: true });
+            video.addEventListener('error', failed, { once: true });
+            video.src = `/api/lms/lectures/${encodeURIComponent(lectureId)}/video`;
+            video.load();
+        });
+
+        loadTranscript(transcript);
+        updateChapters(chapters);
+        document.getElementById('courseLectureTitle').textContent = lecture.title;
+        document.getElementById('courseLectureSummary').textContent = content.summary || '';
+        document.getElementById('courseLectureSummaryPanel').hidden = !content.summary;
+        document.getElementById('courseLectureNotice').hidden = false;
+        document.getElementById('backToCourseBtn').onclick = () => {
+            const referrer = new URL(document.referrer || window.location.href);
+            if (referrer.origin === window.location.origin
+                && ['/student', '/instructor'].includes(referrer.pathname)) {
+                window.history.back();
+            } else {
+                window.location.assign('/student');
+            }
+        };
+        document.querySelector('[data-tab="transcript"]')?.click();
+
+        const prompt = document.getElementById('courseCheckpointPrompt');
+        const playbackStatus = document.getElementById('coursePlaybackStatus');
+        courseLectureTracker = trackLectureVideo(video, lectureId, lmsApi, playbackStatus);
+        courseCheckpointController = attachCheckpointQuestions({
+            video,
+            lectureId,
+            checkpoints: visibleCheckpoints,
+            tracker: courseLectureTracker,
+            prompt,
+            request: lmsApi,
+            notify: showError,
+        });
+        const questionCount = visibleCheckpoints.length === 1
+            ? '1 timed question'
+            : `${visibleCheckpoints.length} timed questions`;
+        showNotification(
+            `Instructor-approved transcript, chapters, and ${questionCount} loaded.`,
+            'success',
+        );
+    } catch (error) {
+        showError(`Could not open this course lecture in Lecture Tools: ${error.message}`);
+    } finally {
+        showLoading(false);
+    }
 }
 
 export async function loadUploadedVideo(videoId, mediaExportId = null) {

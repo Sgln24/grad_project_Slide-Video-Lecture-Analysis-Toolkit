@@ -9,7 +9,7 @@ from fusion import (
     FusionValidationError,
     MAX_DOCUMENT_BYTES,
     MAX_VIDEO_SOURCES,
-    ensure_local_model_available,
+    ensure_groq_available,
     run_local_fusion,
     validate_fusion_inputs,
 )
@@ -48,44 +48,39 @@ class LocalFusionTests(unittest.TestCase):
         finally:
             path.unlink(missing_ok=True)
 
-    def test_local_model_unavailability_stops_without_cloud_fallback(self):
-        class OfflineResponse:
-            def __enter__(self):
-                raise OSError("offline")
-
-            def __exit__(self, exc_type, exc, tb):
-                return False
-
-        with patch("fusion.urlopen", side_effect=OSError("offline")):
-            with self.assertRaisesRegex(RuntimeError, "Ollama"):
-                ensure_local_model_available("llama3.2:3b")
+    def test_groq_requires_an_api_key_only_when_selected(self):
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "GROQ_API_KEY"):
+                ensure_groq_available()
 
     def test_run_local_fusion_creates_pptx_and_pdf(self):
-        class FakeResponse:
-            def __enter__(self):
-                return self
+        with tempfile.TemporaryDirectory() as directory:
+            payload = self._upload("notes.txt", "This lecture explains machine learning and neural networks.")
+            result = run_local_fusion(
+                video_sources=["lecture-a", "lecture-b"],
+                uploaded_files=[payload],
+                output_dir=Path(directory),
+            )
+            pptx = Path(result["artifacts"]["pptx"])
+            pdf = Path(result["artifacts"]["pdf"])
+            self.assertTrue(pptx.exists())
+            self.assertTrue(pdf.exists())
+            self.assertGreater(len(result["relationships"]), 0)
+            self.assertEqual(result["local_model"]["runtime"], "Local synthesis")
+            self.assertFalse(result["used_cloud_fallback"])
 
-            def __exit__(self, exc_type, exc, tb):
-                return False
-
-            def read(self):
-                return json.dumps({"models": [{"name": "llama3.2:3b"}]}).encode("utf-8")
-
-        with patch("fusion.urlopen", return_value=FakeResponse()):
-            with tempfile.TemporaryDirectory() as directory:
-                payload = self._upload("notes.txt", "This lecture explains machine learning and neural networks.")
-                result = run_local_fusion(
-                    video_sources=["lecture-a", "lecture-b"],
-                    uploaded_files=[payload],
-                    model_name="llama3.2:3b",
-                    output_dir=Path(directory),
-                )
-                pptx = Path(result["artifacts"]["pptx"])
-                pdf = Path(result["artifacts"]["pdf"])
-                self.assertTrue(pptx.exists())
-                self.assertTrue(pdf.exists())
-                self.assertGreater(len(result["relationships"]), 0)
-                self.assertEqual(result["local_model"]["runtime"], "Ollama")
+    def test_groq_is_called_only_with_consent(self):
+        payload = self._upload("notes.txt", "This lecture explains machine learning and neural networks.")
+        with patch("fusion.ensure_groq_available"), \
+                patch("fusion._cloud_narrative", return_value=["Unified narrative"]) as narrative, \
+                patch.dict("os.environ", {"GROQ_API_KEY": "test-key"}, clear=False), \
+                tempfile.TemporaryDirectory() as directory:
+            result = run_local_fusion(
+                uploaded_files=[payload], allow_cloud_fallback=True, output_dir=Path(directory)
+            )
+        narrative.assert_called_once()
+        self.assertEqual(result["local_model"]["runtime"], "Groq")
+        self.assertTrue(result["used_cloud_fallback"])
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@
     <title>LectureSeek · Resource Finder</title>
     <script src="/static/js/theme.js"></script>
     <link rel="stylesheet" href="/static/theme.css">
+    <link rel="stylesheet" href="/static/nav-dropdown.css">
     <link rel="stylesheet" href="/static/app.css">
 </head>
 <body class="app-page">
@@ -40,9 +41,9 @@
             </fieldset>
             <label class="check"><input id="resourceUseLlm" type="checkbox" checked> <span>Use AI for analysis and ranking</span></label>
             <label class="check" for="resourceCloudFallback">
-                <input id="resourceCloudFallback" type="checkbox" checked>
-                <span>Cloud fallback (Groq)
-                    <small>Used only if the local model is unavailable; analyzed text is sent to Groq. Search providers always receive your search query.</small>
+                <input id="resourceCloudFallback" type="checkbox">
+                <span>Use Groq AI
+                    <small>When selected, analyzed text and candidate resource titles/descriptions are sent to Groq. Search providers always receive your search query.</small>
                 </span>
             </label>
             <div class="actions">

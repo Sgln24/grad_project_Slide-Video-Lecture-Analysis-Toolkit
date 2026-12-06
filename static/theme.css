@@ -371,6 +371,12 @@ body:has(#clipMergeStatus > .progress-elapsed.is-running) #startClipMergeBtn {
     outline: 2px solid var(--brand);
     outline-offset: -2px;
 }
+.video-summary-controls { justify-content: flex-start; }
+.video-summary-controls p {
+    flex: 1 1 220px;
+    margin: 0;
+    color: var(--text-2);
+}
 .video-summary-status { margin: 4px 8px; }
 #videoSummaryText {
     margin: 8px 0;
@@ -380,6 +386,97 @@ body:has(#clipMergeStatus > .progress-elapsed.is-running) #startClipMergeBtn {
     overflow-wrap: anywhere;
 }
 #videoSummaryText:empty { display: none; }
+.video-summary-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 8px 0;
+}
+.video-summary-video-help {
+    display: block;
+    margin: 4px 0 8px;
+    color: var(--text-2);
+}
+.video-summary-panel video {
+    display: block;
+    width: min(100%, 720px);
+    max-height: 405px;
+    margin: 8px 0;
+    background: #000;
+}
+.video-summary-panel video[hidden] { display: none; }
+.ai-summary-controls,
+.ai-summary-result {
+    margin: 12px 8px;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface-1);
+}
+.ai-summary-controls h3,
+.ai-summary-result h3 {
+    margin: 0 0 8px;
+    font-size: 14px;
+}
+.ai-summary-controls > p,
+.ai-summary-slide p {
+    color: var(--text-2);
+}
+.ai-summary-consent {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin: 10px 0;
+    color: var(--text-2);
+    font-size: 12px;
+}
+.ai-summary-result video {
+    display: block;
+    width: min(100%, 960px);
+    max-height: 540px;
+    margin: 8px 0;
+    background: #000;
+}
+.ai-summary-result[hidden],
+.ai-summary-manifest[hidden] { display: none; }
+.ai-summary-manifest > summary {
+    width: fit-content;
+    padding: 6px 0;
+    cursor: pointer;
+    color: var(--text-2);
+}
+.ai-summary-slide-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 10px;
+    margin-top: 8px;
+}
+.ai-summary-slide {
+    min-width: 0;
+    padding: 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface-2);
+}
+.ai-summary-slide-seek {
+    width: 100%;
+    padding: 5px 0;
+    border: 0;
+    background: transparent;
+    color: var(--text-1);
+    text-align: left;
+    cursor: pointer;
+}
+.ai-summary-slide img {
+    display: block;
+    width: 100%;
+    border-radius: 4px;
+}
+.ai-summary-slide p {
+    margin: 6px 0 0;
+    font-size: 12px;
+}
 
 @media (min-width: 900px) {
     .player-column:has(#speakerTimeline:not([hidden])) #videoPlayer {

@@ -1,5 +1,5 @@
-fastapi
-uvicorn
+fastapi==0.115.14
+uvicorn==0.34.2
 SQLAlchemy>=2.0,<3
 alembic>=1.13,<2
 PyJWT>=2.8,<3
@@ -10,6 +10,8 @@ python-multipart
 jinja2
 google-genai
 openai
+celery[redis]
+edge-tts
 python-docx
 # Required by application startup and PDF export routes.
 reportlab

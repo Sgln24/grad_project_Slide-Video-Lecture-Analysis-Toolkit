@@ -27,22 +27,9 @@
         }
     }
 
-    async function checkRuntime() {
+    function checkRuntime() {
         const note = $('fusionRuntime');
-        try {
-            const response = await fetch('/fusion_runtime_status');
-            const payload = await response.json().catch(() => ({}));
-            if (response.ok) {
-                setAlert(note, 'Local model ready: ' + payload.model + '. Fusion will run on your machine.', 'ok');
-            } else {
-                const cloud = payload.cloud_fallback_allowed
-                    ? 'Cloud fallback (Groq) is available.'
-                    : 'Set GROQ_API_KEY to enable cloud fallback.';
-                setAlert(note, 'Local model not ready — ' + (payload.error || 'Ollama unavailable') + ' ' + cloud, 'warn');
-            }
-        } catch (error) {
-            setAlert(note, 'Could not check the local model runtime.', 'warn');
-        }
+        setAlert(note, 'Fusion works without a model runtime. Groq is used only when you opt in and GROQ_API_KEY is configured.', 'ok');
     }
 
     function renderResult(payload) {

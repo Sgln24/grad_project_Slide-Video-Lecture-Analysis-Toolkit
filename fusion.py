@@ -9,20 +9,11 @@ import zipfile
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable, List, Optional
-from urllib.error import URLError
-from urllib.request import Request, urlopen
 
 MAX_VIDEO_SOURCES = 5
 MAX_DOCUMENT_BYTES = 20 * 1024 * 1024
 SUPPORTED_DOCUMENT_EXTENSIONS = {".txt", ".md", ".docx", ".pdf", ".pptx"}
-LOCAL_RUNTIME = "Ollama"
-LOCAL_MODEL_DEFAULT = "llama3.2:3b"
-LOCAL_MODEL_ALTERNATIVES = [
-    "llama3.2:3b",
-    "qwen2.5:3b-instruct",
-    "mistral:7b-instruct",
-    "phi3:mini",
-]
+GROQ_MODEL_DEFAULT = os.getenv("TUTOR_GROQ_MODEL", "openai/gpt-oss-20b")
 
 
 class FusionValidationError(ValueError):
@@ -321,47 +312,30 @@ def synthesize_local_lecture(source_entries: List[dict[str, Any]], relationships
     }
 
 
-def ensure_local_model_available(model_name: str = LOCAL_MODEL_DEFAULT, *, require_running: bool = True):
-    """Require a local model runtime and never silently fall back to cloud APIs."""
-    if not model_name:
-        model_name = LOCAL_MODEL_DEFAULT
-    candidates = [model_name]
-    if model_name not in LOCAL_MODEL_ALTERNATIVES:
-        candidates.extend(LOCAL_MODEL_ALTERNATIVES)
-    for candidate in candidates:
-        try:
-            base_url = os.getenv("OLLAMA_HOST") or os.getenv("OLLAMA_BASE_URL") or "http://127.0.0.1:11434"
-            request = Request(f"{base_url.rstrip('/')}/api/tags", method="GET")
-            with urlopen(request, timeout=2.5) as response:
-                payload = json.loads(response.read().decode("utf-8", errors="replace"))
-            models = payload.get("models", [])
-            names = {model.get("name", "") for model in models if isinstance(model, dict)}
-            if not require_running:
-                return {"runtime": LOCAL_RUNTIME, "model": candidate, "ready": True}
-            if candidate in names or any(name.startswith(candidate.rstrip(":*")) for name in names):
-                return {"runtime": LOCAL_RUNTIME, "model": candidate, "ready": True}
-        except (URLError, ValueError, TimeoutError, OSError):
-            pass
-    raise RuntimeError(
-        "Local fusion requires a running Ollama runtime. Install Ollama, run 'ollama pull "
-        f"{LOCAL_MODEL_DEFAULT}', and ensure http://127.0.0.1:11434 is reachable, "
-        "or tick the cloud fallback option (needs GROQ_API_KEY)."
-    )
+def ensure_groq_available(model_name: str = GROQ_MODEL_DEFAULT):
+    """Validate Groq configuration before making a consented API request."""
+    if not os.getenv("GROQ_API_KEY"):
+        raise RuntimeError("Groq AI was selected, but GROQ_API_KEY is not configured.")
+    try:
+        import openai  # noqa: F401
+    except ImportError as error:
+        raise RuntimeError("Groq AI requires the 'openai' package installed.") from error
+    return {"runtime": "Groq", "model": model_name, "ready": True}
 
 
-def _cloud_narrative(source_entries: List[dict[str, Any]]) -> List[str]:
-    """Ask Groq (only after explicit consent) for a short unified narrative of the sources."""
+def _cloud_narrative(source_entries: List[dict[str, Any]], model_name: str = GROQ_MODEL_DEFAULT) -> List[str]:
+    """Ask Groq for a short unified narrative after explicit user consent."""
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
-        raise RuntimeError("Cloud fallback was requested but GROQ_API_KEY is not configured.")
+        raise RuntimeError("Groq AI was selected, but GROQ_API_KEY is not configured.")
     try:
         from openai import OpenAI
     except ImportError as error:
-        raise RuntimeError("Cloud fallback needs the 'openai' package installed.") from error
+        raise RuntimeError("Groq AI requires the 'openai' package installed.") from error
     material = "\n\n".join(f"[{s['label']}]\n{_normalize_text(s['text'])[:3000]}" for s in source_entries[:8])
     client = OpenAI(api_key=api_key, base_url="https://api.groq.com/openai/v1")
     reply = client.chat.completions.create(
-        model=os.getenv("TUTOR_GROQ_MODEL", "openai/gpt-oss-20b"),
+        model=model_name,
         messages=[
             {"role": "system", "content": "You merge several lecture sources into one study narrative. Use only the supplied text. Reply with 4 to 6 short bullet lines, one per line, no preamble."},
             {"role": "user", "content": material},
@@ -485,15 +459,8 @@ def generate_fusion_artifacts(output_dir: Path, source_entries: List[dict[str, A
     return {"title": lesson["title"], "pptx_path": pptx_path, "pdf_path": pdf_path, "lesson": lesson}
 
 
-def run_local_fusion(video_sources: Optional[Iterable[Any]] = None, uploaded_files: Optional[Iterable[Any]] = None, *, model_name: str = LOCAL_MODEL_DEFAULT, output_dir: Optional[Path] = None, allow_cloud_fallback: bool = False):
+def run_local_fusion(video_sources: Optional[Iterable[Any]] = None, uploaded_files: Optional[Iterable[Any]] = None, *, model_name: str = GROQ_MODEL_DEFAULT, output_dir: Optional[Path] = None, allow_cloud_fallback: bool = False):
     validated = validate_fusion_inputs(video_sources=video_sources, uploaded_files=uploaded_files)
-    used_cloud = False
-    try:
-        ensure_local_model_available(model_name)
-    except RuntimeError:
-        if not allow_cloud_fallback:
-            raise
-        used_cloud = True
 
     source_entries: List[dict[str, Any]] = []
     for video_id in validated["video_sources"]:
@@ -510,7 +477,10 @@ def run_local_fusion(video_sources: Optional[Iterable[Any]] = None, uploaded_fil
         })
 
     relationships = discover_cross_source_relationships(source_entries)
-    narrative = _cloud_narrative(source_entries) if used_cloud else None
+    if allow_cloud_fallback:
+        ensure_groq_available(model_name)
+    narrative = _cloud_narrative(source_entries, model_name) if allow_cloud_fallback else None
+    used_cloud = allow_cloud_fallback
     lesson = synthesize_local_lecture(source_entries, relationships, narrative=narrative)
     export_root = Path(output_dir) if output_dir is not None else Path.cwd() / "fusion_exports" / uuid.uuid4().hex
     artifacts = generate_fusion_artifacts(export_root, source_entries, title=lesson["title"], narrative=narrative)
@@ -523,6 +493,9 @@ def run_local_fusion(video_sources: Optional[Iterable[Any]] = None, uploaded_fil
             "pdf": str(artifacts["pdf_path"]),
         },
         "validation": validated,
-        "local_model": {"runtime": "Groq (cloud fallback)" if used_cloud else LOCAL_RUNTIME, "model": os.getenv("TUTOR_GROQ_MODEL", "openai/gpt-oss-20b") if used_cloud else model_name},
+        "local_model": {
+            "runtime": "Groq" if used_cloud else "Local synthesis",
+            "model": model_name if used_cloud else "deterministic",
+        },
         "used_cloud_fallback": used_cloud,
     }

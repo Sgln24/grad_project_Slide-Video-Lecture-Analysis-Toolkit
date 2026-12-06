@@ -1,8 +1,8 @@
-"""Grounded visual lecture explanation: builds a hierarchical concept map from a transcript.
+"""Grounded visual lecture explanation built from transcript evidence.
 
 Every node's references point at real transcript segments (and the slide active at that time),
-so timestamps are never invented. An optional LLM (local Ollama first, Groq only with explicit
-consent) rewrites the explanations; without one, an extractive fallback is used.
+so timestamps are never invented. Groq can rewrite explanations with explicit consent; otherwise
+the map uses an extractive fallback.
 """
 from __future__ import annotations
 
@@ -14,18 +14,14 @@ import re
 import time
 from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.request import Request, urlopen
-
 from embeddings import extract_text_from_ocr
 from project_paths import SCENES_DIR, TRANSCRIPTS_DIR
 from tutor import (
-    LOCAL_TUTOR_HOST,
-    LOCAL_TUTOR_MODEL,
     OpenAI,
     TutorError,
     _format_timestamp,
     _load_json,
-    _local_ollama_available,
+    groq_disabled,
     load_transcript_segments,
 )
 
@@ -52,7 +48,7 @@ LLM_SYSTEM = (
 
 
 def local_only() -> bool:
-    return os.getenv("TUTOR_LOCAL_ONLY", "false").lower() not in {"0", "false", "no"}
+    return groq_disabled()
 
 
 def mindmap_path(video_id: str):
@@ -195,20 +191,6 @@ def _extractive_section(index: int, section: List[Dict[str, Any]], keywords: Lis
     }
 
 
-def _ollama_json(prompt: str) -> Optional[Dict[str, Any]]:
-    if not _local_ollama_available():
-        return None
-    payload = {"model": LOCAL_TUTOR_MODEL, "prompt": f"{LLM_SYSTEM}\n\n{prompt}", "stream": False, "format": "json",
-               "options": {"temperature": 0.2}}
-    request = Request(f"{LOCAL_TUTOR_HOST.rstrip('/')}/api/generate", method="POST",
-                      headers={"Content-Type": "application/json"}, data=json.dumps(payload).encode("utf-8"))
-    try:
-        with urlopen(request, timeout=90) as response:
-            return _parse_json(json.loads(response.read().decode("utf-8", "replace")).get("response", ""))
-    except Exception:
-        return None
-
-
 def _groq_json(prompt: str) -> Optional[Dict[str, Any]]:
     if not os.getenv("GROQ_API_KEY") or OpenAI is None:
         return None
@@ -306,20 +288,32 @@ def generate_mindmap(video_id: str, *, use_llm: bool = True, allow_cloud_fallbac
     keywords = _keywords(sections)
     nodes = [_extractive_section(i, sec, keywords[i], scenes) for i, sec in enumerate(sections)]
 
-    if local_only():
+    groq_was_disabled = local_only()
+    if groq_was_disabled and allow_cloud_fallback:
+        notices = ["Groq AI is disabled because TUTOR_LOCAL_ONLY is set."]
+    else:
+        notices = []
+    if groq_was_disabled:
         allow_cloud_fallback = False
-    methods, notices = set(), []
+    methods = set()
     if use_llm:
         for node, section in zip(nodes, sections):
             prompt = "Lecture text:\n" + "\n".join(seg["text"] for seg in section)[:6000]
-            data, method = _ollama_json(prompt), "llm-local"
-            if data is None and allow_cloud_fallback:
+            data, method = None, "extractive"
+            if allow_cloud_fallback:
                 data, method = _groq_json(prompt), "llm-groq"
                 if data is not None and not any("Groq" in n for n in notices):
-                    notices.append("Lecture text for some sections was sent to Groq because you allowed cloud fallback.")
+                    notices.append("Lecture text for some sections was sent to Groq with your consent.")
+                elif data is None and not any("Groq" in n for n in notices):
+                    notices.append(
+                        "Groq AI was unavailable; explanations were extracted from the transcript. "
+                        "Check GROQ_API_KEY and the Groq model configuration."
+                    )
             if data is not None:
                 apply_llm(node, section, data, method, scenes)
-            methods.add(node["method"])
+                methods.add(node["method"])
+            else:
+                methods.add("extractive")
     if "extractive" in methods or not methods:
         notices.append("Some explanations are extracted directly from the transcript rather than AI-written.")
     result = {
