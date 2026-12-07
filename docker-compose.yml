@@ -18,6 +18,7 @@ services:
       - ./instructor_lms.py:/app/instructor_lms.py
       - ./schemas.py:/app/schemas.py
       - ./routers:/app/routers
+      - ./services:/app/services
       - ./templates:/app/templates
       # Persist downloaded Hugging Face / PyTorch model caches between runs.
       - slidedec_hf_cache:/root/.cache/huggingface
