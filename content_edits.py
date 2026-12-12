@@ -96,7 +96,7 @@ def _snapshot(video_id, kind, language, source, version_id, transcript_language=
             raise HTTPException(409, "The selected transcript source changed. Reopen the editor.")
         active_path = (TRANSCRIPTS_DIR / f"{video_id}_translated_{selected_language}.json" if selected_language
                        else TRANSCRIPTS_DIR / f"{video_id}_{source}.json")
-        if _read(active_path) != transcript:
+        if transcript_versions.sanitize_asr_confidence(_read(active_path)) != transcript:
             raise HTTPException(409, "Another transcript version is now active. Reload it before editing.")
     else:
         path = (TRANSCRIPTS_DIR / f"{video_id}_translated_{selected_language}.json" if selected_language
@@ -106,6 +106,8 @@ def _snapshot(video_id, kind, language, source, version_id, transcript_language=
             transcript = _read(TRANSCRIPTS_DIR / f"{video_id}.json", [])
     if not isinstance(transcript, list) or not transcript:
         raise HTTPException(409, "Load a saved transcript before editing this content.")
+    if kind == "transcript":
+        transcript = transcript_versions.sanitize_asr_confidence(transcript)
     _rows(transcript)
     if kind == "transcript":
         return transcript, entry
@@ -347,6 +349,8 @@ def mutate_outline(original, data, duration=None):
                             "flagged", "flag_reason", "skipped"):
                     if key in edit:
                         target[key] = edit[key]
+                if "skipped" in edit and not edit["skipped"]:
+                    target.pop("skipped_by_ai", None)
                 if target.get("unassigned") and (target.get("title") != previous_title or not target.get("flagged")):
                     target.pop("unassigned", None)
     if action != "delete" and "end_timestamp" in data.get("item", {}):
@@ -841,8 +845,48 @@ async def save_content_edits(video_id: str, request: Request):
             else:
                 if not isinstance(edits, list) or len(edits) != len(original):
                     raise HTTPException(400, "The transcript segment count must not change.")
-                content = [{**item, "text": _text(text, "Transcript text")}
-                           for item, text in zip(original, edits)]
+                content = []
+                for item, edit in zip(original, edits):
+                    if isinstance(edit, str):
+                        text = _text(edit, "Transcript text")
+                        updated = {**item, "text": text}
+                        content.append(updated)
+                        continue
+                    if not isinstance(edit, dict):
+                        raise HTTPException(400, "Each transcript edit must be text or an object.")
+                    text = _text(edit.get("text"), "Transcript text")
+                    updated = {**item, "text": text}
+                    if "words" in edit:
+                        old_words = item.get("words")
+                        new_words = edit["words"]
+                        if (
+                            not isinstance(old_words, list)
+                            or not isinstance(new_words, list)
+                            or len(old_words) != len(new_words)
+                        ):
+                            raise HTTPException(400, "Word edits must preserve the existing word timing structure.")
+                        words = []
+                        for old_word, new_word in zip(old_words, new_words):
+                            if not isinstance(old_word, dict) or not isinstance(new_word, dict):
+                                raise HTTPException(400, "Transcript words must be objects.")
+                            if any(new_word.get(key) != old_word.get(key)
+                                   for key in ("start", "end")
+                                   if key in old_word):
+                                raise HTTPException(400, "Word edits cannot change recognition timing.")
+                            word_text = new_word.get("word")
+                            if (
+                                not isinstance(word_text, str) or len(word_text) > 200
+                                or not word_text.strip()
+                            ):
+                                raise HTTPException(400, "Transcript word must be non-empty text of at most 200 characters.")
+                            words.append({
+                                **old_word,
+                                "word": word_text,
+                            })
+                        if "".join(word.get("word", "") for word in words).strip() != text:
+                            raise HTTPException(400, "Segment text must match its edited words.")
+                        updated["words"] = words
+                    content.append(updated)
                 if transcript_versions.content_hash(content) == transcript_versions.content_hash(original):
                     raise HTTPException(400, "No transcript text has changed. Use Cancel to keep the original.")
                 path = SUMMARIES_DIR / (f"{video_id}_summary_{language}.json" if language else f"{video_id}.json")

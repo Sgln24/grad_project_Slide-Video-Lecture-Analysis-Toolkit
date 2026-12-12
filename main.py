@@ -58,7 +58,12 @@ from project_paths import STATIC_DIR, VIDEO_DIR, TRANSCRIPTS_DIR, SCENES_DIR, TH
 from processors.video_processor import VideoProcessor
 from processors.scene_processor import SceneProcessor
 from processors.ocr_processor import OCRProcessor
-from processors.transcript_processor import TranscriptProcessor, get_huggingface_token, SPEAKER_MODES
+from processors.transcript_processor import (
+    TranscriptProcessor,
+    get_huggingface_token,
+    get_transcription_glossary_courses,
+    SPEAKER_MODES,
+)
 from cloud_transcribe import cloud_provider_status, recommended_transcription_model
 from transcribe import get_whisper_device_config
 from processors.embedding_processor import EmbeddingProcessor
@@ -72,6 +77,8 @@ from content_languages import localized_scenes, scene_title
 from content_history import router as content_history_router, ContentHistoryMiddleware
 from routers.quiz import router as quiz_router
 from routers.ai_slide_deck import router as ai_slide_deck_router
+from routers.transcript_ai import router as transcript_ai_router
+from services.transcript_ai import convert_spoken_math, suggest_transcription_glossary
 
 load_dotenv()
 
@@ -92,6 +99,7 @@ app.include_router(library_search_router)
 app.include_router(content_history_router)
 app.include_router(quiz_router)
 app.include_router(ai_slide_deck_router)
+app.include_router(transcript_ai_router)
 app.add_middleware(ContentHistoryMiddleware)
 
 ensure_app_directories()
@@ -188,11 +196,13 @@ transcript_processor = TranscriptProcessor()
 embedding_processor = EmbeddingProcessor()
 summary_processor = SummaryProcessor()
 app.state.summary_processor = summary_processor
+app.state.transcript_processor = transcript_processor
 
 def parse_uploaded_transcript(text, suffix):
     if suffix == ".json":
         data = json.loads(text)
-        return data if isinstance(data, list) else data.get("segments", [])
+        segments = data if isinstance(data, list) else data.get("segments", [])
+        return transcript_versions.sanitize_asr_confidence(segments)
     lines = text.replace("\r\n", "\n").split("\n")
     result = []
     index = 0
@@ -212,7 +222,7 @@ def parse_uploaded_transcript(text, suffix):
         elif line and not line.isdigit():
             result.append({"start": result[-1]["start"] + 1 if result else 0, "duration": 0, "text": line})
         index += 1
-    return result
+    return transcript_versions.sanitize_asr_confidence(result)
 
 def detect_transcript_language(transcript):
     sample = " ".join(item.get("text", "") for item in transcript[:30])
@@ -379,6 +389,7 @@ async def translate_transcript(video_id: str, request: Request):
         "updated_at": time.time(),
     }
     translated = translation["transcript"][:len(transcript)]
+    translated = transcript_versions.sanitize_asr_confidence(translated)
     translated_title_segments = translation["transcript"][len(transcript):]
     transcript_versions.sync_existing(video_id)
     (TRANSCRIPTS_DIR / f"{video_id}_translated_{target}.json").write_text(
@@ -973,12 +984,39 @@ def get_transcript_preference():
 async def get_transcript(video_id: str, source: str):
     return await transcript_processor.get_transcript(video_id, source)
 
+@app.get("/cleaned_transcript/{video_id}")
+async def cleaned_transcript(video_id: str, source: str = "whisper", language: str | None = None):
+    try:
+        cleaned_entry = await asyncio.to_thread(
+            transcript_processor.read_cleaned_transcript_entry, video_id, source, language
+        )
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
+    transcript = cleaned_entry["transcript"]
+    transcript, math_conversion = await convert_spoken_math(summary_processor, transcript)
+    return {
+        "success": True,
+        "view": "cleaned",
+        "transcript": transcript,
+        "math_conversion": math_conversion,
+        "code_switching": cleaned_entry["code_switching"],
+    }
+
 @app.post("/generate_whisper_transcript/{video_id}")
 async def generate_whisper_transcript(video_id: str, request: Request, background_tasks: BackgroundTasks):
     try:
         options = await request.json()
     except json.JSONDecodeError:
         options = {}
+    if not options.get("speakers_only", False):
+        try:
+            await _ensure_auto_transcription_glossary(video_id)
+        except (ValueError, RuntimeError) as error:
+            raise HTTPException(status_code=500, detail=f"Could not prepare automatic glossary: {error}") from error
     return await transcript_processor.generate_whisper_transcript(
         video_id,
         background_tasks,
@@ -988,6 +1026,7 @@ async def generate_whisper_transcript(video_id: str, request: Request, backgroun
         str(options.get("prompt") or "").strip() or None,
         speakers_only=bool(options.get("speakers_only", False)),
         speaker_mode=options.get("speaker_mode", "fast"),
+        language=options.get("language"),
     )
 
 @app.get("/whisper_transcript_status/{video_id}")
@@ -1002,13 +1041,97 @@ async def cancel_whisper_transcript(video_id: str):
 async def transcript_metadata(video_id: str):
     return {"metadata": transcript_processor._public_whisper_metadata(video_id)}
 
+async def _ensure_auto_transcription_glossary(video_id):
+    glossary = await asyncio.to_thread(
+        transcript_processor.read_transcription_glossary_entry, video_id
+    )
+    if glossary["saved"]:
+        return glossary
+    scenes_path = SCENES_DIR / f"{video_id}.json"
+    try:
+        scenes = json.loads(scenes_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        scenes = []
+    except (OSError, json.JSONDecodeError) as error:
+        logging.getLogger(__name__).warning(
+            "Could not read slide OCR for automatic glossary %s: %s", video_id, error
+        )
+        scenes = []
+    result = await suggest_transcription_glossary(summary_processor, scenes)
+    if result["terms"]:
+        await asyncio.to_thread(
+            transcript_processor.save_transcription_glossary,
+            video_id,
+            result["terms"],
+            None,
+            result["source"],
+        )
+        glossary = {**result, "saved": True}
+    return glossary
+
+@app.get("/transcription_glossary/{video_id}")
+async def get_transcription_glossary(video_id: str, course_id: str | None = None):
+    try:
+        glossary = await asyncio.to_thread(
+            transcript_processor.read_transcription_glossary_entry, video_id, course_id
+        )
+        course_ids = await asyncio.to_thread(
+            get_transcription_glossary_courses, video_id
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
+    return {**glossary, "course_ids": course_ids}
+
+@app.put("/transcription_glossary/{video_id}")
+async def put_transcription_glossary(video_id: str, request: Request):
+    try:
+        data = await request.json()
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail="Glossary must be valid JSON.") from error
+    if not isinstance(data, dict) or not isinstance(data.get("terms"), list):
+        raise HTTPException(status_code=400, detail="Glossary terms must be provided as a list.")
+    try:
+        current = await asyncio.to_thread(
+            transcript_processor.read_transcription_glossary_entry,
+            video_id,
+            data.get("course_id"),
+        )
+        source = (
+            "auto_ai_edited"
+            if current["source"] in {"auto_ai", "auto_ai_edited", "ocr_fallback"}
+            else "manual"
+        )
+        terms = await asyncio.to_thread(
+            transcript_processor.save_transcription_glossary,
+            video_id,
+            data["terms"],
+            data.get("course_id"),
+            source,
+        )
+        course_ids = await asyncio.to_thread(
+            get_transcription_glossary_courses, video_id
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {"success": True, "terms": terms, "source": source, "course_ids": course_ids}
+
 @app.post("/speaker_names/{video_id}")
 async def speaker_names(video_id: str, request: Request):
-    data = await request.json()
-    names = data.get("names")
+    try:
+        data = await request.json()
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail="Speaker update must be valid JSON.") from error
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Speaker update must be an object.")
+    names = data.get("names", {})
     if not isinstance(names, dict):
-        raise HTTPException(status_code=400, detail="Speaker names must be an object")
-    return await transcript_processor.save_speaker_names(video_id, names)
+        raise HTTPException(status_code=400, detail="Speaker names must be an object.")
+    try:
+        return await transcript_processor.save_speaker_names(video_id, names, data.get("merge"))
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
 @app.post("/compute_embeddings/{video_id}")
 async def compute_embeddings_endpoint(video_id: str, background_tasks: BackgroundTasks):
@@ -1242,7 +1365,9 @@ async def download_video(video_id: str, background_tasks: BackgroundTasks, quali
         if has_whisper_transcript:
             try:
                 with open(active_transcript_path, 'r') as f:
-                    transcript_to_use = json.load(f)
+                    transcript_to_use = transcript_versions.sanitize_asr_confidence(
+                        json.load(f)
+                    )
             except Exception as e:
                 print(f"Error loading existing transcript: {e}")
                 active_language = None
@@ -1409,7 +1534,9 @@ async def chapter_tools(video_id: str, request: Request):
     data = await request.json()
     kind = data.get("kind")
     operation = data.get("operation")
-    if kind not in ("chapters", "slides") or operation not in ("enhance", "translate", "review"):
+    if kind not in ("chapters", "slides") or operation not in (
+        "enhance", "translate", "review", "undo_ai_skips"
+    ):
         raise HTTPException(400, "Invalid content action.")
     language = data.get("language", "")
     selected_language = data.get("transcript_language", "")
@@ -1420,7 +1547,7 @@ async def chapter_tools(video_id: str, request: Request):
             video_id, kind, language, source, version_id, selected_language,
         )
         revision = content_edits._revision(original)
-        target = language if operation in ("enhance", "review") else data.get("target_language")
+        target = language if operation in ("enhance", "review", "undo_ai_skips") else data.get("target_language")
         if target == "transcript":
             transcript = context[1] if context else content_edits._snapshot(
                 video_id, "transcript", selected_language, source, version_id, selected_language,
@@ -1433,7 +1560,24 @@ async def chapter_tools(video_id: str, request: Request):
     if not original:
         raise HTTPException(400, "Load saved content before using this action.")
     try:
-        if operation in ("enhance", "review"):
+        if operation == "undo_ai_skips":
+            if kind != "chapters":
+                raise HTTPException(400, "AI skip undo applies to chapters and sections.")
+            content = copy.deepcopy(original)
+            changed = 0
+            for chapter in content:
+                rows = [chapter, *(chapter.get("sections") or [])]
+                for row in rows:
+                    if not row.get("skipped_by_ai"):
+                        continue
+                    row.pop("skipped_by_ai", None)
+                    row.pop("skipped", None)
+                    row.pop("flagged", None)
+                    row.pop("flag_reason", None)
+                    changed += 1
+            if not changed:
+                raise HTTPException(409, "There are no AI skips to undo.")
+        elif operation in ("enhance", "review"):
             if kind != "chapters":
                 raise HTTPException(400, "Enhancement applies to chapters and sections.")
             summary_processor._refresh_clients()

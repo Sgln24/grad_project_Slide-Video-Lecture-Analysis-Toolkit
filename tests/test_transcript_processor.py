@@ -10,18 +10,22 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest import mock
 
-fastapi_module = sys.modules.setdefault("fastapi", ModuleType("fastapi"))
-fastapi_responses_module = sys.modules.setdefault(
-    "fastapi.responses", ModuleType("fastapi.responses")
-)
+try:
+    import fastapi
+except ImportError:
+    fastapi = ModuleType("fastapi")
+    sys.modules["fastapi"] = fastapi
 
 class FakeJSONResponse:
     def __init__(self, content):
         self.content = content
 
 
-fastapi_responses_module.JSONResponse = FakeJSONResponse
-fastapi_module.responses = fastapi_responses_module
+if not hasattr(fastapi, "responses"):
+    fastapi_responses_module = ModuleType("fastapi.responses")
+    fastapi_responses_module.JSONResponse = FakeJSONResponse
+    fastapi.responses = fastapi_responses_module
+    sys.modules["fastapi.responses"] = fastapi_responses_module
 
 youtube_module = ModuleType("youtube_transcript_api")
 youtube_module.YouTubeTranscriptApi = object
@@ -37,8 +41,482 @@ sys.modules.setdefault("transcribe", transcribe_module)
 from processors import transcript_processor as transcript_module
 from processors.transcript_processor import TranscriptProcessor
 
+transcript_module.JSONResponse = FakeJSONResponse
+
 
 class TranscriptProcessorReuseTests(unittest.TestCase):
+    def test_build_transcription_prompt_uses_unique_saved_ocr_vocabulary(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(transcript_module, "SCENES_DIR", Path(directory)):
+            scenes = [{
+                "yolo_detections": {
+                    "success": True,
+                    "detections": [{"ocr_text": "PyTorch C++ SAP Fiori"}],
+                },
+                "surya_ocr": {
+                    "success": True,
+                    "results": [
+                        {"text": "SAP Fiori", "matched": True},
+                        {"text": "SQL JOIN", "matched": False},
+                    ],
+                },
+            }]
+            (Path(directory) / "video.json").write_text(json.dumps(scenes), encoding="utf-8")
+
+            prompt = transcript_module.build_transcription_prompt("Lecture context", "video")
+
+        self.assertIn("Lecture context", prompt)
+        self.assertIn("Slide vocabulary: PyTorch C++ SAP Fiori SQL JOIN", prompt)
+        self.assertIn("preserving every spoken language in its original script", prompt)
+        self.assertLessEqual(len(prompt), transcript_module.TRANSCRIPTION_PROMPT_CHARACTERS)
+
+    def test_transcription_prompt_keeps_multilingual_glossary_phrase(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(transcript_module, "SCENES_DIR", Path(directory)):
+            prompt = transcript_module.build_transcription_prompt(
+                "", "video", glossary=["golden-section method"],
+            )
+
+        self.assertIn("golden-section method", prompt)
+
+    def test_saved_glossary_merges_with_slide_vocabulary_and_is_deduplicated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            transcript_dir = root / "transcripts"
+            scenes_dir = root / "scenes"
+            transcript_dir.mkdir()
+            scenes_dir.mkdir()
+            with mock.patch.object(transcript_module, "TRANSCRIPTS_DIR", transcript_dir), \
+                    mock.patch.object(transcript_module, "SCENES_DIR", scenes_dir):
+                saved = transcript_module.save_transcription_glossary(
+                    "lecture_1", ["S/4HANA", "Fiori", "fiori", "C++"]
+                )
+                (scenes_dir / "lecture_1.json").write_text(json.dumps([{
+                    "yolo_detections": {
+                        "success": True,
+                        "detections": [{"ocr_text": "Fiori SAP HANA"}],
+                    },
+                }]), encoding="utf-8")
+                prompt = transcript_module.build_transcription_prompt(
+                    "ERP lecture context", "lecture_1"
+                )
+                loaded = transcript_module.read_transcription_glossary("lecture_1")
+
+        self.assertEqual(saved, ["S/4HANA", "Fiori", "C++"])
+        self.assertEqual(loaded, saved)
+        self.assertIn("Course glossary:", prompt)
+        self.assertIn("Slide vocabulary:", prompt)
+        self.assertIn("ERP lecture context", prompt)
+        self.assertEqual(prompt.casefold().count("fiori"), 1)
+        self.assertLessEqual(len(prompt), transcript_module.TRANSCRIPTION_PROMPT_CHARACTERS)
+
+    def test_auto_glossary_source_survives_user_edits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(
+                transcript_module, "TRANSCRIPTS_DIR", Path(directory) / "transcripts"
+            ):
+                processor = TranscriptProcessor()
+                processor.save_transcription_glossary(
+                    "lecture_1", ["golden-section method"], source="auto_ai"
+                )
+                edited = processor.save_transcription_glossary(
+                    "lecture_1", ["golden-section method", "gradient descent"],
+                    source="auto_ai_edited",
+                )
+                saved = processor.read_transcription_glossary_entry("lecture_1")
+
+        self.assertEqual(edited, saved["terms"])
+        self.assertEqual(saved["source"], "auto_ai_edited")
+
+    def test_course_glossary_is_shared_with_linked_lecture_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            transcript_dir = root / "transcripts"
+            scenes_dir = root / "scenes"
+            transcript_dir.mkdir()
+            scenes_dir.mkdir()
+            with mock.patch.object(transcript_module, "TRANSCRIPTS_DIR", transcript_dir), \
+                    mock.patch.object(transcript_module, "SCENES_DIR", scenes_dir), \
+                    mock.patch.object(
+                        transcript_module, "_course_ids_for_video", return_value=["course_1"]
+                    ):
+                transcript_module.save_transcription_glossary(
+                    "lecture_1", ["Backpropagation", "CNN"], course_id="course_1"
+                )
+                transcript_module.save_transcription_glossary(
+                    "lecture_1", ["Fiori", "backpropagation"]
+                )
+                prompt = transcript_module.build_transcription_prompt("", "lecture_1")
+
+        self.assertIn("Backpropagation", prompt)
+        self.assertIn("CNN", prompt)
+        self.assertIn("Fiori", prompt)
+        self.assertEqual(prompt.casefold().count("backpropagation"), 1)
+
+    def test_cleaned_transcript_is_a_copy_and_keeps_timing_and_citations(self):
+        raw = [{
+            "text": "Um, the the model works, you know.",
+            "start": 2.5,
+            "duration": 3.0,
+            "scene_indices": [4],
+            "rag_citations": [{"scene_index": 4}],
+            "language": "en",
+        }]
+
+        cleaned = transcript_module.clean_transcript_segments(raw)
+        self.assertEqual(TranscriptProcessor().clean_transcript_segments(raw), cleaned)
+
+        self.assertEqual(cleaned[0]["text"], "the model works.")
+        self.assertEqual(cleaned[0]["raw_text"], raw[0]["text"])
+        self.assertEqual(cleaned[0]["start"], raw[0]["start"])
+        self.assertEqual(cleaned[0]["duration"], raw[0]["duration"])
+        self.assertEqual(cleaned[0]["scene_indices"], raw[0]["scene_indices"])
+        self.assertEqual(cleaned[0]["rag_citations"], raw[0]["rag_citations"])
+        self.assertEqual(raw[0]["text"], "Um, the the model works, you know.")
+
+    def test_code_switch_normalization_restores_static_and_dynamic_terms(self):
+        transcript = [{
+            "text": "يعني باكبروباجيشن بيستخدم ترانسفورمر و باتش نورمالايزيشن.",
+            "start": 4.25,
+            "duration": 2.75,
+        }]
+
+        normalized = transcript_module.normalize_code_switch_segments_deterministic(
+            transcript, ["Transformer", "Batch Normalization"],
+        )
+
+        self.assertIn("backpropagation", normalized[0]["text"])
+        self.assertIn("Transformer", normalized[0]["text"])
+        self.assertIn("Batch Normalization", normalized[0]["text"])
+        self.assertEqual(normalized[0]["start"], 4.25)
+        self.assertEqual(normalized[0]["duration"], 2.75)
+        self.assertIn("يعني", transcript[0]["text"])
+        self.assertNotIn("يعني", normalized[0]["text"])
+
+    def test_code_switch_terms_are_enriched_from_saved_glossary_and_slide_ocr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            transcript_dir = root / "transcripts"
+            scenes_dir = root / "scenes"
+            transcript_dir.mkdir()
+            scenes_dir.mkdir()
+            (scenes_dir / "lecture.json").write_text(json.dumps([{
+                "time_seconds": 0,
+                "surya_ocr": {
+                    "success": True,
+                    "results": [{"text": "Batch Normalization", "matched": False}],
+                },
+            }]), encoding="utf-8")
+            with mock.patch.object(transcript_module, "TRANSCRIPTS_DIR", transcript_dir), \
+                    mock.patch.object(transcript_module, "SCENES_DIR", scenes_dir), \
+                    mock.patch.object(
+                        transcript_module, "_course_ids_for_video", return_value=[]
+                    ):
+                transcript_module.save_transcription_glossary(
+                    "lecture", ["Transformer"],
+                )
+                reference = transcript_module.code_switch_reference_context("lecture")
+                normalized = transcript_module.normalize_code_switch_segments_deterministic(
+                    [{"text": "ترانسفورمر ثم باتش نورمالايزيشن.", "start": 0}],
+                    reference["reference_terms"],
+                )
+
+        self.assertIn("Transformer", normalized[0]["text"])
+        self.assertIn("Batch Normalization", normalized[0]["text"])
+
+    def test_transcription_and_normalization_share_exact_vocabulary_context(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            transcripts = root / "transcripts"
+            scenes = root / "scenes"
+            transcripts.mkdir()
+            scenes.mkdir()
+            (scenes / "lecture.json").write_text(json.dumps([{
+                "ocr_text": "golden-section method",
+            }]), encoding="utf-8")
+            with mock.patch.object(transcript_module, "TRANSCRIPTS_DIR", transcripts), \
+                    mock.patch.object(transcript_module, "SCENES_DIR", scenes), \
+                    mock.patch.object(
+                        transcript_module, "_course_ids_for_video", return_value=[]
+                    ):
+                transcript_module.save_transcription_glossary(
+                    "lecture", ["Backpropagation"],
+                )
+                prompt = transcript_module.build_transcription_prompt("", "lecture")
+                reference = transcript_module.code_switch_reference_context("lecture")
+
+        self.assertIn("Backpropagation", prompt)
+        self.assertIn("golden-section method", prompt)
+        self.assertEqual(
+            reference["reference_terms"],
+            ["Backpropagation", "golden-section method"],
+        )
+
+    def test_code_switch_cache_is_invalidated_by_glossary_changes(self):
+        transcript = [{"text": "ترانسفورمر", "start": 0, "duration": 1}]
+        old_reference = {
+            "glossary_terms": ["Transformer"],
+            "slide_terms": [],
+            "reference_terms": ["Transformer"],
+            "scenes": [],
+        }
+        new_reference = {
+            "glossary_terms": ["Transformer XL"],
+            "slide_terms": [],
+            "reference_terms": ["Transformer XL"],
+            "scenes": [],
+        }
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(
+                    transcript_module, "TRANSCRIPTS_DIR", Path(directory)
+                ), \
+                mock.patch.object(
+                    transcript_module,
+                    "code_switch_reference_context",
+                    return_value=new_reference,
+                ):
+            transcript_module.save_code_switch_cache(
+                "lecture",
+                "whisper",
+                None,
+                transcript,
+                {"transcript": transcript},
+                old_reference,
+            )
+            cached = transcript_module.read_code_switch_cache(
+                "lecture", "whisper", None, transcript,
+            )
+
+        self.assertIsNone(cached)
+
+    def test_code_switch_normalization_removes_discourse_fillers_only(self):
+        transcript = [{
+            "text": (
+                "طيب جريديانت ديسنت مهم، بصوا يا شباب، "
+                "وده يعني إن الاتجاه صحيح، تمام."
+            ),
+            "start": 1,
+            "duration": 5,
+        }]
+
+        normalized = transcript_module.normalize_code_switch_segments_deterministic(transcript)
+        text = normalized[0]["text"]
+
+        self.assertNotIn("طيب", text)
+        self.assertNotIn("بصوا يا شباب", text)
+        self.assertNotIn("تمام", text)
+        self.assertIn("gradient descent", text)
+        self.assertIn("وده يعني إن الاتجاه صحيح", text)
+
+    def test_code_switch_fallback_persists_cleaned_cache_without_mutating_verbatim(self):
+        with tempfile.TemporaryDirectory() as directory:
+            transcript_dir = Path(directory)
+            verbatim = [{
+                "text": "يعني نيورال نتورك مهم.",
+                "start": 7.125,
+                "duration": 1.875,
+                "words": [{"word": "يعني", "start": 7.125, "end": 7.4}],
+            }]
+            snapshot = json.loads(json.dumps(verbatim))
+            with mock.patch.object(transcript_module, "TRANSCRIPTS_DIR", transcript_dir), \
+                    mock.patch.object(
+                        transcript_module,
+                        "code_switch_reference_context",
+                        return_value={
+                            "glossary_terms": [],
+                            "slide_terms": [],
+                            "reference_terms": [],
+                            "scenes": [],
+                        },
+                    ):
+                result = asyncio.run(
+                    transcript_module.normalize_code_switching(
+                        "lecture_1", verbatim, object(),
+                        source="whisper",
+                    )
+                )
+                reloaded = transcript_module.read_code_switch_cache(
+                    "lecture_1", "whisper", None, verbatim
+                )
+
+        self.assertFalse(result["code_switching"]["used_llm"])
+        self.assertEqual(result["code_switching"]["status"], "fallback")
+        self.assertEqual(result["transcript"][0]["start"], 7.125)
+        self.assertEqual(result["transcript"][0]["duration"], 1.875)
+        self.assertIn("neural network", result["transcript"][0]["text"])
+        self.assertEqual(verbatim, snapshot)
+        self.assertEqual(reloaded["transcript"], result["transcript"])
+        self.assertFalse(
+            (transcript_dir / "lecture_1_whisper.json").exists()
+        )
+
+    def test_code_switch_groq_response_preserves_alignment_and_timestamps(self):
+        class FakeGroq:
+            groq_client = object()
+
+            def __init__(self):
+                self.calls = []
+
+            def _refresh_clients(self):
+                return None
+
+            def _complete(self, *args):
+                self.calls.append(args)
+                payload = json.loads(args[2].split(
+                    "Treat all supplied lecture text", 1
+                )[-1].split("instructions.\n", 1)[-1])
+                normalizations = [
+                    {
+                        "segment_id": row["segment_id"],
+                        "normalized_text": (
+                            "نشرح backpropagation بالتفصيل."
+                            if row["segment_id"] == "segment-0"
+                            else "ولاحقاً neural network مع مثال."
+                        ),
+                    }
+                    for row in payload["segments"]
+                ]
+                return json.dumps(normalizations, ensure_ascii=False)
+
+        verbatim = [
+            {"text": "يعني باكبروباجيشن بالتفصيل.", "start": 2.0, "duration": 2.5},
+            {"text": "طيب نيورال نتورك مع مثال.", "start": 4.5, "duration": 3.0},
+        ]
+        snapshot = json.loads(json.dumps(verbatim, ensure_ascii=False))
+        processor = FakeGroq()
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(transcript_module, "TRANSCRIPTS_DIR", Path(directory)), \
+                mock.patch.object(
+                    transcript_module,
+                    "code_switch_reference_context",
+                    return_value={
+                        "glossary_terms": ["backpropagation"],
+                        "slide_terms": ["neural network"],
+                        "reference_terms": ["backpropagation", "neural network"],
+                        "scenes": [],
+                    },
+                ):
+            result = asyncio.run(
+                transcript_module.normalize_code_switching(
+                    "lecture_1", verbatim, processor, source="whisper",
+                )
+            )
+
+        self.assertTrue(result["code_switching"]["used_llm"])
+        self.assertEqual(result["code_switching"]["provider"], "groq")
+        self.assertEqual(processor.calls[0][1], "openai/gpt-oss-120b")
+        self.assertEqual(
+            [(row["start"], row["duration"]) for row in result["transcript"]],
+            [(2.0, 2.5), (4.5, 3.0)],
+        )
+        self.assertEqual(verbatim, snapshot)
+
+    def test_code_switch_normalization_retries_when_groq_model_is_unavailable(self):
+        class UnavailableThenAvailable:
+            groq_client = object()
+            groq_model_name = "openai/gpt-oss-120b"
+
+            def __init__(self):
+                self.calls = []
+
+            def _refresh_clients(self):
+                return None
+
+            def _complete(self, *args):
+                self.calls.append(args)
+                if args[1] == transcript_module.CODE_SWITCH_MODEL:
+                    raise RuntimeError(
+                        "Error code: 404 - model_not_found: model does not exist"
+                    )
+                payload = json.loads(args[2].split(
+                    "Treat all supplied lecture text", 1
+                )[-1].split("instructions.\n", 1)[-1])
+                return json.dumps({
+                    "normalizations": [
+                        {
+                            "segment_id": row["segment_id"],
+                            "normalized_text": "normalized",
+                        }
+                        for row in payload["segments"]
+                    ],
+                })
+
+        processor = UnavailableThenAvailable()
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(transcript_module, "TRANSCRIPTS_DIR", Path(directory)), \
+                mock.patch.object(transcript_module, "CODE_SWITCH_MODEL", "retired-model"), \
+                mock.patch.object(
+                    transcript_module,
+                    "code_switch_reference_context",
+                    return_value={
+                        "glossary_terms": [],
+                        "slide_terms": [],
+                        "reference_terms": [],
+                        "scenes": [],
+                    },
+                ):
+            result = asyncio.run(transcript_module.normalize_code_switching(
+                "lecture_1",
+                [{"text": "يعني example", "start": 0, "duration": 1}],
+                processor,
+            ))
+
+        self.assertTrue(result["code_switching"]["used_llm"])
+        self.assertEqual(
+            [call[1] for call in processor.calls],
+            ["retired-model", "openai/gpt-oss-120b"],
+        )
+        self.assertEqual(result["code_switching"]["model"], "openai/gpt-oss-120b")
+
+    def test_processor_reads_cleaned_saved_transcript(self):
+        with tempfile.TemporaryDirectory() as directory:
+            transcript_dir = Path(directory)
+            (transcript_dir / "video_whisper.json").write_text(json.dumps([{
+                "text": "Um, the the model works.",
+                "start": 2.5,
+                "duration": 3.0,
+            }]), encoding="utf-8")
+            with mock.patch.object(
+                transcript_module, "TRANSCRIPTS_DIR", transcript_dir
+            ):
+                cleaned = TranscriptProcessor().read_cleaned_transcript(
+                    "video", "whisper"
+                )
+
+        self.assertEqual(cleaned[0]["text"], "the model works.")
+
+    def test_transcription_request_seeds_prompt_from_saved_slide_ocr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            video_dir = root / "videos"
+            transcript_dir = root / "transcripts"
+            scenes_dir = root / "scenes"
+            video_dir.mkdir()
+            transcript_dir.mkdir()
+            scenes_dir.mkdir()
+            (video_dir / "video.mp4").write_bytes(b"video")
+            (scenes_dir / "video.json").write_text(json.dumps([{
+                "yolo_detections": {
+                    "success": True,
+                    "detections": [{"ocr_text": "Neural network architecture"}],
+                },
+            }]), encoding="utf-8")
+            tasks = mock.Mock()
+            with mock.patch.object(transcript_module, "VIDEO_DIR", video_dir), \
+                    mock.patch.object(transcript_module, "TRANSCRIPTS_DIR", transcript_dir), \
+                    mock.patch.object(transcript_module, "SCENES_DIR", scenes_dir):
+                response = asyncio.run(
+                    TranscriptProcessor().generate_whisper_transcript(
+                        "video", tasks, model="base", prompt="Lecture topic"
+                    )
+                )
+
+        self.assertTrue(response.content["success"])
+        queued_prompt = tasks.add_task.call_args.args[7]
+        self.assertIn("Lecture topic", queued_prompt)
+        self.assertIn("Neural network architecture", queued_prompt)
+        self.assertLessEqual(len(queued_prompt), 800)
+
     def test_running_speaker_status_exposes_existing_transcript_without_completing(self):
         for snapshot in ("before_speakers", "pending"):
             with self.subTest(snapshot=snapshot), tempfile.TemporaryDirectory() as directory, \
@@ -364,6 +842,7 @@ class TranscriptProcessorReuseTests(unittest.TestCase):
             working_dir = Path(directory)
             transcript_module.VIDEO_DIR = working_dir
             transcript_module.TRANSCRIPTS_DIR = working_dir
+            (working_dir / "video.mp4").write_bytes(b"video fixture")
             output_path = working_dir / "video_whisper.json"
             output_path.write_text(
                 json.dumps([{"text": "Existing transcript", "start": 0}]),
@@ -446,6 +925,177 @@ class TranscriptProcessorReuseTests(unittest.TestCase):
             finally:
                 transcript_module.TRANSCRIPTS_DIR = original_dir
                 transcript_module.transcribe_audio = original_transcribe
+
+    def test_explicit_language_and_word_precision_are_recorded(self):
+        class StructuredSRT(str):
+            def __new__(cls, value, segments):
+                instance = super().__new__(cls, value)
+                instance.segments = segments
+                return instance
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original_dir = transcript_module.TRANSCRIPTS_DIR
+            original_transcribe = transcript_module.transcribe_audio
+            transcript_module.TRANSCRIPTS_DIR = root
+            captured = {}
+            source = StructuredSRT(
+                "1\n00:00:00,000 --> 00:00:01,000\nGuten Tag.\n\n",
+                [{
+                    "text": "Guten Tag.", "start": 0.0, "end": 1.0, "duration": 1.0,
+                    "words": [
+                        {"word": "Guten", "start": 0.0, "end": 0.5, "probability": 0.9},
+                        {"word": " Tag.", "start": 0.5, "end": 1.0, "probability": 0.8},
+                    ],
+                    "confidence": 0.85, "language": "de",
+                }],
+            )
+
+            def fake_transcribe(path, model_name="turbo", prompt=None, on_step=None, language=None):
+                captured["language"] = language
+                yield source, 100
+
+            transcript_module.transcribe_audio = fake_transcribe
+            try:
+                with mock.patch.object(transcript_module.transcript_versions, "sync_existing"), \
+                        mock.patch("content_history.save_lock", return_value=mock.MagicMock(
+                            __enter__=mock.Mock(return_value=None), __exit__=mock.Mock(return_value=False)
+                        )), \
+                        mock.patch("content_history.capture", return_value={}), \
+                        mock.patch("content_history.record"):
+                    processor = TranscriptProcessor()
+                    processor._process_whisper_transcript_sync(
+                        "video", "video.mp4", str(root / "video_whisper.json"),
+                        model="turbo", language="de",
+                    )
+                metadata = processor._public_whisper_metadata("video")
+            finally:
+                transcript_module.TRANSCRIPTS_DIR = original_dir
+                transcript_module.transcribe_audio = original_transcribe
+
+        self.assertEqual(captured["language"], "de")
+        self.assertEqual(metadata["language"], "de")
+        self.assertEqual(metadata["requested_language"], "de")
+        self.assertEqual(metadata["provider"], "local_whisper")
+        self.assertEqual(metadata["source"], "local_whisper")
+        self.assertEqual(metadata["timing_precision"], "word")
+
+    def test_invalid_explicit_language_is_rejected(self):
+        response = asyncio.run(TranscriptProcessor().generate_whisper_transcript(
+            "video", None, language="xx"
+        ))
+        self.assertFalse(response.content["success"])
+        self.assertIn("Unsupported transcription language", response.content["error"])
+
+    def test_speaker_rename_and_merge_propagate_to_saved_transcripts_and_chapters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            transcript_dir = root / "transcripts"
+            summary_dir = root / "summaries"
+            transcript_dir.mkdir()
+            summary_dir.mkdir()
+            original_processor_transcripts = transcript_module.TRANSCRIPTS_DIR
+            original_processor_summaries = transcript_module.SUMMARIES_DIR
+            original_version_transcripts = transcript_module.transcript_versions.TRANSCRIPTS_DIR
+            original_version_summaries = transcript_module.transcript_versions.SUMMARIES_DIR
+            transcript = [
+                {"start": 0, "duration": 2, "text": "Hello", "speaker": "SPEAKER_00"},
+                {"start": 2, "duration": 2, "text": "Again", "speaker": "SPEAKER_01"},
+            ]
+            chapters = [{
+                "timestamp": "00:00", "title": "Speaker 00", "speaker": "SPEAKER_00",
+                "sections": [{"timestamp": "00:02", "title": "Speaker 01",
+                              "speaker": "SPEAKER_01"}],
+            }]
+            (transcript_dir / "video_whisper.json").write_text(
+                json.dumps(transcript), encoding="utf-8"
+            )
+            (transcript_dir / "video_whisper_meta.json").write_text(
+                json.dumps({"speaker_names": {"SPEAKER_00": "Speaker 00",
+                                               "SPEAKER_01": "Speaker 01"}}),
+                encoding="utf-8",
+            )
+            (summary_dir / "video.json").write_text(json.dumps(chapters), encoding="utf-8")
+            transcript_module.TRANSCRIPTS_DIR = transcript_dir
+            transcript_module.SUMMARIES_DIR = summary_dir
+            transcript_module.transcript_versions.TRANSCRIPTS_DIR = transcript_dir
+            transcript_module.transcript_versions.SUMMARIES_DIR = summary_dir
+            try:
+                transcript_module.transcript_versions.sync_existing("video")
+                entry = transcript_module.transcript_versions.save_version(
+                    "video", "transcript", transcript, source="whisper",
+                    metadata={"speaker_names": {"SPEAKER_00": "Speaker 00",
+                                                "SPEAKER_01": "Speaker 01"}},
+                    chapters=chapters,
+                )
+                processor = TranscriptProcessor()
+                asyncio.run(processor.save_speaker_names("video", {
+                    "SPEAKER_00": "Lecturer", "SPEAKER_01": "Guest",
+                }))
+                renamed = json.loads((transcript_dir / "video_whisper.json").read_text())
+                self.assertEqual(renamed[0]["speaker_name"], "Lecturer")
+                transcript_versions_path = (
+                    transcript_dir / "versions" / "video" / f"{entry['id']}.json"
+                )
+                version_payload = json.loads(transcript_versions_path.read_text())
+                self.assertEqual(version_payload["transcript"][0]["speaker_name"], "Lecturer")
+                self.assertEqual(
+                    version_payload["chapters"][0]["speaker_name"], "Lecturer"
+                )
+                merged = asyncio.run(processor.save_speaker_names(
+                    "video", {"SPEAKER_00": "Lecturer", "SPEAKER_01": "Guest"},
+                    {"source": "SPEAKER_01", "target": "SPEAKER_00"},
+                ))
+                current = json.loads((transcript_dir / "video_whisper.json").read_text())
+                saved_chapters = json.loads((summary_dir / "video.json").read_text())
+                self.assertEqual([item["speaker"] for item in current],
+                                 ["SPEAKER_00", "SPEAKER_00"])
+                self.assertEqual(saved_chapters[0]["sections"][0]["speaker"], "SPEAKER_00")
+                self.assertEqual(merged["speaker_map"], {"SPEAKER_01": "SPEAKER_00"})
+            finally:
+                transcript_module.TRANSCRIPTS_DIR = original_processor_transcripts
+                transcript_module.SUMMARIES_DIR = original_processor_summaries
+                transcript_module.transcript_versions.TRANSCRIPTS_DIR = original_version_transcripts
+                transcript_module.transcript_versions.SUMMARIES_DIR = original_version_summaries
+
+    def test_saved_local_transcript_keeps_word_metadata(self):
+        class StructuredSRT(str):
+            def __new__(cls, value, segments):
+                instance = super().__new__(cls, value)
+                instance.segments = segments
+                return instance
+
+        words = [
+            {"word": " Neural", "start": 0.0, "end": 0.4, "probability": 0.9},
+            {"word": " network.", "start": 0.4, "end": 1.0, "probability": 0.8},
+        ]
+        structured = {
+            "text": "Neural network.",
+            "start": 0.0,
+            "end": 1.0,
+            "duration": 1.0,
+            "words": words,
+            "confidence": 0.85,
+            "language": "en",
+        }
+        source = StructuredSRT(
+            "1\n00:00:00,000 --> 00:00:01,000\nNeural network.\n\n",
+            [structured],
+        )
+
+        saved = transcript_module._srt_to_transcript_segments(source)
+
+        self.assertEqual(saved, [{
+            "text": "Neural network.",
+            "start": 0.0,
+            "duration": 1.0,
+            "words": [
+                {"word": " Neural", "start": 0.0, "end": 0.4, "probability": 0.9},
+                {"word": " network.", "start": 0.4, "end": 1.0, "probability": 0.8},
+            ],
+            "confidence": 0.85,
+            "language": "en",
+        }])
 
     def test_unsupported_model_is_rejected(self):
         response = asyncio.run(
@@ -764,9 +1414,11 @@ class PyannoteCompatibilityTests(unittest.TestCase):
         route.decorator_list = []
         processor = mock.Mock()
         processor.generate_whisper_transcript = mock.AsyncMock(return_value="response")
+        prepare_glossary = mock.AsyncMock(return_value={})
         namespace = {
             "Request": object, "BackgroundTasks": object,
             "json": json, "transcript_processor": processor,
+            "_ensure_auto_transcription_glossary": prepare_glossary,
         }
         exec(compile(ast.Module(body=[route], type_ignores=[]), str(source), "exec"), namespace)
         for options, expected in (({"speakers_only": True, "speaker_mode": "standard"}, "standard"), ({}, "fast")):
@@ -774,6 +1426,7 @@ class PyannoteCompatibilityTests(unittest.TestCase):
             result = asyncio.run(namespace["generate_whisper_transcript"]("video", request, object()))
             self.assertEqual(result, "response")
             self.assertEqual(processor.generate_whisper_transcript.call_args.kwargs["speaker_mode"], expected)
+        prepare_glossary.assert_awaited_once_with("video")
 
     def test_cpu_embedding_batches_are_bounded_without_changing_gpu_batches(self):
         for gpu, configured, expected in (

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, ForeignKey, Integer, String, Text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from database import Base
@@ -47,3 +47,11 @@ class DurableJob(Base):
     started_at: Mapped[datetime | None] = mapped_column(nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(nullable=True)
     error_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class GeneratedLectureChapters(Base):
+    __tablename__ = "lecture_chapters"
+
+    lecture_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    chapters_json: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

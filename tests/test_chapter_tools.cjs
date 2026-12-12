@@ -5,7 +5,8 @@ const vm = require('node:vm');
 const read = file => fs.readFileSync(path.join(__dirname, '..', 'static', 'js', file), 'utf8')
     .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');
 const ids = {};
-for (const id of ['enhanceChaptersBtn', 'translateChaptersBtn', 'translateSlideTitlesBtn',
+for (const id of ['enhanceChaptersBtn', 'undoAiSkipsBtn', 'translateChaptersBtn', 'translateSlideTitlesBtn',
+    'reviewDisruptionsBtn',
     'contentTranslationTarget', 'slideTranslationTarget', 'confirmChapterTranslationBtn',
     'chapterTranslationDialog', 'chapterTranslationContext']) {
     ids[id] = {textContent: id, value: 'transcript',
@@ -49,6 +50,7 @@ vm.runInContext(read('content-languages.js') + '\n' + read('chapter-tools.js'), 
 context.initChapterTools();
 (async () => {
     assert.equal(ids.enhanceChaptersBtn.disabled, false);
+    assert.equal(ids.undoAiSkipsBtn.disabled, true, 'Undo is hidden until an AI skip exists');
     state.summaryGenerationInProgress = true;
     events.summaryGenerationChanged();
     assert.equal(ids.enhanceChaptersBtn.disabled, true);

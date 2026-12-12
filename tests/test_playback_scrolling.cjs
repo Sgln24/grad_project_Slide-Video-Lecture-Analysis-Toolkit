@@ -19,7 +19,11 @@ const line = {
 const context = vm.createContext({
     elements: {videoPlayer: {currentTime: 5}, transcriptContainer: container},
     state: {currentTranscript: [{start: 0, duration: 10, text: 'Lecture'}]},
-    document: {querySelectorAll: () => [line], addEventListener() {}},
+    document: {
+        querySelectorAll: () => [line],
+        addEventListener() {},
+        getElementById: () => null,
+    },
 });
 vm.runInContext(read('scroll-utils.js') + '\n' + read('transcript.js'), context);
 context.updateActiveTranscript();

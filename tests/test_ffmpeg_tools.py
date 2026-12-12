@@ -3,7 +3,9 @@ import asyncio
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import ffmpeg_tools
@@ -22,6 +24,21 @@ class MediaExecutableTests(unittest.TestCase):
                 mock.patch.object(ffmpeg_tools.shutil, "which", side_effect=[None, "resolved-ffmpeg"]) as which:
             self.assertEqual(ffmpeg_tools.media_executable("ffmpeg"), "resolved-ffmpeg")
             self.assertIn("updated-install-path", which.call_args.kwargs["path"])
+
+    def test_selects_companion_audio_when_video_fragment_has_no_audio(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            video = root / "lecture.f243.webm"
+            audio = root / "lecture.f251.webm"
+            video.write_bytes(b"video")
+            audio.write_bytes(b"audio")
+            with mock.patch.object(
+                ffmpeg_tools, "has_audio_stream",
+                side_effect=lambda path: Path(path) == audio,
+            ):
+                selected = ffmpeg_tools.select_media_with_audio(video)
+
+        self.assertEqual(selected, str(audio))
 
     def test_explicit_executable_is_used(self):
         with mock.patch.dict(os.environ, {"FFMPEG_BINARY": "custom-ffmpeg"}, clear=True), \

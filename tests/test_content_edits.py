@@ -125,6 +125,64 @@ class ContentEditsTests(unittest.TestCase):
         merged = content_edits.outline_operations(chapters, [{"action": "merge_chapter", "chapter": 0}])
         self.assertEqual([item["title"] for item in merged[0]["resources"]], ["Docs", "Second"])
 
+    def test_inline_word_correction_persists_without_changing_word_timing(self):
+        transcript = copy.deepcopy(self.transcript)
+        transcript[0].update({
+            "text": "Neural network.",
+            "words": [
+                {"word": " Neural", "start": 0.0, "end": 0.4, "probability": 0.45},
+                {"word": " network.", "start": 0.4, "end": 1.0, "probability": 0.9},
+            ],
+            "confidence": 0.675,
+            "scene_indices": [3],
+        })
+        self.write(self.TRANSCRIPTS_DIR / "vid_whisper.json", transcript)
+        edits = [
+            {
+                "text": "Natural network.",
+                "words": [
+                    {"word": " Natural", "start": 0.0, "end": 0.4, "probability": 0.45},
+                    {"word": " network.", "start": 0.4, "end": 1.0, "probability": 0.9},
+                ],
+            },
+            "Second",
+        ]
+
+        saved = self.save("transcript", edits)["content"]
+
+        self.assertEqual(saved[0]["text"], "Natural network.")
+        self.assertEqual(saved[0]["words"][0]["word"], " Natural")
+        self.assertEqual(saved[0]["words"][0]["start"], 0.0)
+        self.assertEqual(saved[0]["words"][0]["probability"], 0.45)
+        self.assertEqual(saved[0]["confidence"], 0.675)
+        self.assertEqual(saved[0]["scene_indices"], [3])
+        self.assertEqual(json.loads((self.TRANSCRIPTS_DIR / "vid_whisper.json").read_text()), saved)
+        versions = transcript_versions.list_versions("vid")
+        edited = next(item for item in versions if item.get("edited"))
+        original = next(item for item in versions if item.get("kind") == "transcript"
+                        and not item.get("edited"))
+        _, historical = transcript_versions.read_version("vid", original["id"])
+        self.assertEqual(historical[0]["text"], "Neural network.")
+        self.assertEqual(historical[0]["words"][0]["probability"], 0.45)
+
+    def test_inline_word_edit_rejects_timestamp_changes(self):
+        transcript = copy.deepcopy(self.transcript)
+        transcript[0].update({
+            "text": "Hello.",
+            "words": [{"word": "Hello.", "start": 0.0, "end": 1.0, "probability": 0.9}],
+        })
+        self.write(self.TRANSCRIPTS_DIR / "vid_whisper.json", transcript)
+        edits = [
+            {"text": "Hi.", "words": [
+                {"word": "Hi.", "start": 0.1, "end": 1.0, "probability": 0.9},
+            ]},
+            "Second",
+        ]
+
+        self.save("transcript", edits, status=400)
+
+        self.assertEqual(json.loads((self.TRANSCRIPTS_DIR / "vid_whisper.json").read_text()), transcript)
+
     def edit_row(self, action, chapter, section=None, item=None, status=200, revision=None):
         response = self.client.post("/outline_item/vid", json={
             "action": action, "chapter": chapter, "section": section, "item": item,
@@ -155,6 +213,21 @@ class ContentEditsTests(unittest.TestCase):
         self.edit_row("delete", 1, 0)
         self.edit_row("delete", 1)
         self.assertEqual(len(self.get("chapters")["content"]), 2)
+
+    def test_manually_unskipping_an_ai_row_removes_the_ai_marker(self):
+        chapters = copy.deepcopy(self.chapters)
+        chapters[0]["sections"][0].update(
+            flagged=True, skipped=True, skipped_by_ai=True,
+            flag_reason="Waiting for reconnection",
+        )
+        self.write(self.SUMMARIES_DIR / "vid.json", chapters)
+
+        saved = self.edit_row(
+            "update", 0, 0, item={"skipped": False}
+        )["content"][0]["sections"][0]
+
+        self.assertFalse(saved["skipped"])
+        self.assertNotIn("skipped_by_ai", saved)
         self.assertEqual(json.loads((self.TRANSCRIPTS_DIR / "vid_whisper.json").read_text()), self.transcript)
 
     def test_row_validation_never_overwrites_saved_outline(self):

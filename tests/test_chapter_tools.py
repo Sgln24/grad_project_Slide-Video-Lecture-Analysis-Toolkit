@@ -90,6 +90,23 @@ class ChapterToolsTests(unittest.TestCase):
         self.processor._verify_section_boundaries.assert_not_awaited()
         self.assertEqual(json.loads((self.SUMMARIES_DIR / "vid.json").read_text()), result)
 
+    def test_undo_ai_skips_clears_only_ai_review_flags_and_saves(self):
+        chapters = copy.deepcopy(self.chapters)
+        chapters[0]["sections"][0].update(
+            flagged=True, skipped=True, skipped_by_ai=True,
+            flag_reason="Waiting for reconnection",
+        )
+        chapters[1].update(flagged=True, skipped=False, flag_reason="Manual review")
+        self.write(self.SUMMARIES_DIR / "vid.json", chapters)
+
+        result = self.action(operation="undo_ai_skips")["content"]
+
+        self.assertNotIn("skipped_by_ai", result[0]["sections"][0])
+        self.assertNotIn("skipped", result[0]["sections"][0])
+        self.assertNotIn("flag_reason", result[0]["sections"][0])
+        self.assertEqual(result[1]["flag_reason"], "Manual review")
+        self.assertEqual(json.loads((self.SUMMARIES_DIR / "vid.json").read_text()), result)
+
     def test_translation_can_follow_open_transcript_or_choose_independent_language(self):
         self.write(self.TRANSCRIPTS_DIR / "vid_translated_en.json", self.transcript)
         self.assertEqual(self.action(transcript_language="en", target_language="transcript")["language"], "en")

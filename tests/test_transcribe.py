@@ -66,7 +66,7 @@ def transcript_result():
             )
         ],
     )
-    return iter([segment]), SimpleNamespace(duration=5)
+    return iter([segment]), SimpleNamespace(duration=5, language="en")
 
 
 class TranscribeAudioTests(unittest.TestCase):
@@ -98,6 +98,15 @@ class TranscribeAudioTests(unittest.TestCase):
         self.assertIn("00:00:01,250 --> 00:00:03,500", result[0][0])
         self.assertIn("Segment text", result[0][0])
         self.assertEqual(result[0][1], 70)
+        self.assertIsInstance(result[0][0], str)
+        self.assertEqual(result[0][0].segments[0]["language"], "en")
+        self.assertEqual(result[0][0].segments[0]["words"], [{
+            "word": " Segment text",
+            "start": 1.25,
+            "end": 3.5,
+            "probability": 0.95,
+        }])
+        self.assertEqual(result[0][0].segments[0]["confidence"], 0.95)
         self.mock_decoder.assert_called_once_with("video.mp4")
 
     def test_gpu_keeps_batch_size_sixteen(self):
@@ -117,6 +126,17 @@ class TranscribeAudioTests(unittest.TestCase):
         list(transcribe.transcribe_audio("video.mp4", prompt="SAP Fiori lecture"))
         options = FakePipeline.options or FakeWhisperModel.options
         self.assertEqual(options["initial_prompt"], "SAP Fiori lecture")
+
+    def test_explicit_language_is_passed_to_whisper(self):
+        list(transcribe.transcribe_audio("video.mp4", language="de"))
+        options = FakePipeline.options or FakeWhisperModel.options
+        self.assertEqual(options["language"], "de")
+
+    def test_initial_prompt_is_limited_to_whisper_safe_length(self):
+        long_prompt = "SAP Fiori " * 120
+        list(transcribe.transcribe_audio("video.mp4", prompt=long_prompt))
+        options = FakePipeline.options or FakeWhisperModel.options
+        self.assertEqual(len(options["initial_prompt"]), transcribe.INITIAL_PROMPT_CHARACTERS)
 
     def test_selected_model_is_loaded(self):
         list(transcribe.transcribe_audio("video.mp4", model_name="large-v3"))

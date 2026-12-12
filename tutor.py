@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 
 from embeddings import compute_embeddings, get_model
 from project_paths import TRANSCRIPTS_DIR
-from processors.transcript_versions import get_active_source
+from processors.transcript_versions import content_hash, get_active_source
 
 try:
     from openai import OpenAI
@@ -58,6 +58,28 @@ def _video_transcript_paths(video_id: str) -> List[Path]:
     active_kind = active.get("kind") if isinstance(active, dict) else None
     active_source = active.get("source") if isinstance(active, dict) else None
     active_language = active.get("language") if isinstance(active, dict) else None
+
+    raw_path = None
+    cache_path = None
+    if active_kind == "translation" and active_language:
+        raw_path = TRANSCRIPTS_DIR / f"{video_id}_translated_{active_language}.json"
+        cache_path = (
+            TRANSCRIPTS_DIR
+            / f"{video_id}_translated_{active_language}_code_switch_normalized.json"
+        )
+    else:
+        source = active_source if active_source in {"uploaded", "youtube"} else "whisper"
+        raw_path = TRANSCRIPTS_DIR / f"{video_id}_{source}.json"
+        cache_path = TRANSCRIPTS_DIR / f"{video_id}_{source}_code_switch_normalized.json"
+    raw = _load_json(raw_path, None)
+    cached = _load_json(cache_path, None)
+    if (
+        isinstance(raw, list) and raw
+        and isinstance(cached, dict)
+        and cached.get("source_fingerprint") == content_hash(raw)
+        and isinstance(cached.get("transcript"), list)
+    ):
+        preferred_paths.append(cache_path)
 
     versions_dir = TRANSCRIPTS_DIR / "versions" / video_id
     if versions_dir.exists():

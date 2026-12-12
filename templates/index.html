@@ -14,6 +14,8 @@
     <link rel="stylesheet" href="/static/compact-layout.css?v=slide-downloads-20261007">
     <link rel="stylesheet" href="/static/theme.css?v=visible-options-20261019">
     <link rel="stylesheet" href="/static/nav-dropdown.css">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
+    <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
     <style>
         /* Styles for fuzzy search highlighting */
         .search-highlight {
@@ -492,6 +494,20 @@
                                 </label>
                                 <span>Fuzzy Search</span>
                             </div>
+                            <button id="transcriptCleanedViewBtn" class="btn btn-secondary btn-action" type="button" aria-pressed="false">Cleaned analysis view</button>
+                            <button id="transcriptCodeSwitchBtn" class="btn btn-secondary btn-action" type="button" aria-pressed="false" disabled>Code-Switch Normalize (AR/EN)</button>
+                            <span id="transcriptCodeSwitchStatus" class="code-switch-status-badge" role="status" hidden></span>
+                            <small id="cleanedTranscriptStatus" class="cleaned-transcript-status" role="status" aria-live="polite"></small>
+                            <div class="transcript-confidence-controls" aria-label="Low-confidence transcript review">
+                                <label for="transcriptConfidenceThreshold">Low confidence below</label>
+                                <input id="transcriptConfidenceThreshold" type="number" min="0" max="1" step="0.05" value="0.75">
+                                <label><input id="transcriptLowConfidenceFilter" type="checkbox"> Only low-confidence items</label>
+                                <button id="nextLowConfidenceBtn" class="btn btn-secondary btn-action" type="button">Next low-confidence</button>
+                                <button id="transcriptAutoFixBtn" class="btn btn-secondary btn-action" type="button" disabled>Auto-Fix Low Confidence</button>
+                                <button id="acceptAllTranscriptFixesBtn" class="btn btn-primary btn-action" type="button" hidden>Accept All</button>
+                            </div>
+                            <small id="transcriptConfidenceStatus" class="cleaned-transcript-status" role="status" aria-live="polite"></small>
+                            <small id="transcriptAutoFixStatus" class="transcript-ai-status" role="status" aria-live="polite"></small>
                             <button id="transcriptOptionsBtn" class="btn btn-secondary btn-options" type="button">
                                 Transcript options
                             </button>
@@ -505,10 +521,6 @@
                             </div>
                             <div class="transcript-export-actions">
                                 <button id="identifySpeakersBtn" class="btn btn-secondary btn-action" type="button" title="Keep transcript text and add speaker labels">Label speakers</button>
-                                <select id="speakerMode" class="speaker-mode-select" aria-label="Speaker identification mode" title="Fast analyzes the full audio with less overlap. Short speaker changes may be less precise. Applies to Label speakers and transcription with speaker identification.">
-                                    <option value="standard">Speakers: Standard</option>
-                                    <option value="fast" selected>Speakers: Fast</option>
-                                </select>
                                 <button id="edit-transcript-btn" class="btn btn-secondary btn-action" type="button" disabled>Edit transcript</button>
                                 <button id="openCaptionStyleBtn" class="btn btn-secondary btn-action" type="button"><i class="fas fa-film" aria-hidden="true"></i> Add captions to video</button>
                                 <button id="downloadTranscriptBtn" class="btn btn-secondary btn-action" type="button"><i class="fas fa-download" aria-hidden="true"></i> Download transcript</button>
@@ -520,6 +532,19 @@
                                     <button id="closeTranscriptOptionsBtn" class="dialog-close" type="submit" value="cancel" aria-label="Close transcript options">&times;</button>
                                 </div>
                             <div class="transcript-generation-controls" id="transcriptGenerationControls">
+                                    <section class="transcription-glossary-panel" aria-label="Automatic technical-term glossary">
+                                        <div class="transcription-glossary-heading">
+                                            <strong>Automatic technical-term glossary</strong>
+                                            <span id="transcriptionGlossarySource" class="transcription-glossary-badge">Auto-AI</span>
+                                        </div>
+                                        <p>Suggested from slide text and used to preserve technical terms. Edit or remove incorrect suggestions; one term per line.</p>
+                                        <textarea id="transcriptionGlossaryTerms" rows="4" maxlength="4000" aria-label="AI-suggested technical terms"></textarea>
+                                        <small id="transcriptionGlossaryStatus" role="status" aria-live="polite"></small>
+                                        <div class="transcription-glossary-actions">
+                                            <button id="refreshTranscriptionGlossaryBtn" class="btn btn-secondary btn-action" type="button">Refresh AI suggestions</button>
+                                            <button id="saveTranscriptionGlossaryBtn" class="btn btn-secondary btn-action" type="button">Save glossary edits</button>
+                                        </div>
+                                    </section>
                                 <label for="transcriptModel">Transcription model</label>
                                 <select id="transcriptModel">
                                     <optgroup label="On this server (Whisper)">
@@ -537,26 +562,6 @@
                                     </optgroup>
                                 </select>
                                 <small id="transcriptModelHelp">The default adapts to this session's GPU and API keys.</small>
-                                <details class="ui-disclosure">
-                                <summary>Advanced transcription options</summary>
-                                <div class="disclosure-content">
-                                <label for="transcriptPrompt">Context prompt (optional)</label>
-                                <textarea id="transcriptPrompt" rows="2" maxlength="2000" placeholder="Example: SAP lecture about S/4HANA and Fiori; lecturer Dr. MÃ¼ller. Preserve acronyms and product names."></textarea>
-                                <small>Names and terms to recognize.</small>
-                                <label><input type="checkbox" id="transcriptDiarization"> Identify speakers</label>
-                                <small id="speakerDiarizationHelp">
-                                    <strong id="speakerDiarizationTokenStatus"></strong>
-                                    <span id="speakerDiarizationSetup">
-                                    Create a Hugging Face read token, accept the terms for
-                                    <a href="https://huggingface.co/pyannote/speaker-diarization-3.1" target="_blank" rel="noopener noreferrer">speaker-diarization-3.1</a>
-                                    and
-                                    <a href="https://huggingface.co/pyannote/segmentation-3.0" target="_blank" rel="noopener noreferrer">segmentation-3.0</a>
-                                    (or <a href="https://huggingface.co/pyannote/speaker-diarization-community-1" target="_blank" rel="noopener noreferrer">speaker-diarization-community-1</a>),
-                                    then set <code>HF_TOKEN</code> in the server environment and restart the server.
-                                    </span>
-                                </small>
-                                </div>
-                                </details>
                                 <button id="regenerateTranscriptAction" class="btn btn-secondary btn-action" type="button">Regenerate transcript</button>
                                 <label for="transcriptFile">Upload transcript file</label>
                                 <input id="transcriptFile" type="file" accept=".txt,.srt,.vtt,.json">
@@ -753,6 +758,7 @@
                                     <div class="chapter-tools-grid">
                                         <button id="enhanceChaptersBtn" class="btn btn-secondary btn-action" type="button" disabled>Enhance chapters</button>
                                         <button id="reviewDisruptionsBtn" class="btn btn-secondary btn-action" type="button" disabled title="AI marks and skips only high-confidence non-core parts during playback. Nothing is deleted.">Recheck non-core parts</button>
+                                        <button id="undoAiSkipsBtn" class="btn btn-secondary btn-action" type="button" disabled title="Undo playback skips added by AI. Chapter boundaries and text remain unchanged.">Undo AI skips</button>
                                         <label><input type="checkbox" id="chapterSlidesToggle"> Show detected slides in outline</label>
                                     </div>
                                 </details>

@@ -1,6 +1,7 @@
 """Keeps every generated transcript and translation of a video so it can be chosen again."""
 import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -72,6 +73,57 @@ def content_hash(segments):
     return hashlib.sha1(json.dumps(normalized, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def sanitize_asr_confidence(segments):
+    """Keep only finite ASR confidence scores in their normalized 0-1 range."""
+    if not isinstance(segments, list):
+        return segments
+
+    def valid_score(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        try:
+            numeric = float(value)
+        except (OverflowError, ValueError):
+            return False
+        return math.isfinite(numeric) and 0 <= numeric <= 1
+
+    result = []
+    for segment in segments:
+        if not isinstance(segment, dict):
+            result.append(segment)
+            continue
+        cleaned = dict(segment)
+        if "word" in cleaned and "text" not in cleaned and "words" not in cleaned:
+            probability = cleaned.get("probability")
+            if not valid_score(probability):
+                cleaned.pop("probability", None)
+            result.append(cleaned)
+            continue
+        confidence = cleaned.get("confidence")
+        if not valid_score(confidence):
+            cleaned.pop("confidence", None)
+        words = segment.get("words")
+        if isinstance(words, list):
+            cleaned_words = []
+            for word in words:
+                if not isinstance(word, dict):
+                    cleaned_words.append(word)
+                    continue
+                normalized_word = dict(word)
+                probability = normalized_word.get("probability")
+                if not valid_score(probability):
+                    normalized_word.pop("probability", None)
+                cleaned_words.append(normalized_word)
+            cleaned["words"] = cleaned_words
+        result.append(cleaned)
+    return result
+
+
+def strip_asr_confidence(segments):
+    """Backward-compatible alias for the confidence metadata normalizer."""
+    return sanitize_asr_confidence(segments)
+
+
 def _text_hash(segments):
     return hashlib.sha1(json.dumps(
         [[round(float(item.get("start", 0) or 0), 2), str(item.get("text", "")).strip()]
@@ -119,6 +171,7 @@ def _describe(entry):
 def save_version(video_id, kind, segments, *, source=None, language=None, model=None,
                  metadata=None, chapters=None, created_at=None, based_on=None, edited=False):
     """Store a transcript version; identical content updates the existing entry."""
+    segments = sanitize_asr_confidence(segments)
     if kind not in {"transcript", "translation"} or not segments:
         return None
     digest = content_hash(segments)
@@ -276,14 +329,14 @@ def read_version(video_id, version_id):
     path = _versions_dir(video_id) / f"{entry['id']}.json"
     with path.open(encoding="utf-8") as file:
         payload = json.load(file)
-    return dict(entry), payload["transcript"]
+    return dict(entry), sanitize_asr_confidence(payload["transcript"])
 
 
 def activate_version(video_id, version_id):
     """Make a stored version the current transcript used by summaries and exports."""
     entry = _find(video_id, version_id)
     payload = _read_json(_versions_dir(video_id) / f"{version_id}.json", {})
-    segments = payload.get("transcript") or []
+    segments = sanitize_asr_confidence(payload.get("transcript") or [])
     if not segments:
         raise KeyError(version_id)
     if entry["kind"] == "translation":

@@ -158,6 +158,20 @@ class InstructorLmsTests(unittest.TestCase):
             html = (templates / filename).read_text(encoding="utf-8")
             self.assertIn('href="/"', html, filename)
 
+    def test_course_ids_for_video_maps_linked_lectures(self):
+        with instructor_lms._connect() as db:
+            db.execute("INSERT INTO lectures VALUES(?,?,?,?,?,?,?,?,?,?)", (
+                "lecture_glossary", self.course["id"], None, "Glossary lecture",
+                "media_glossary_1", None, "draft", "{}", None, instructor_lms._now(),
+            ))
+
+        self.assertEqual(
+            instructor_lms.course_ids_for_video("media_glossary_1"),
+            [self.course["id"]],
+        )
+        with self.assertRaises(ValueError):
+            instructor_lms.course_ids_for_video("../invalid")
+
     def test_lms_navigation_template_renders_links_instead_of_jinja_source(self):
         for path in ("/instructor", "/student"):
             with self.subTest(path=path):

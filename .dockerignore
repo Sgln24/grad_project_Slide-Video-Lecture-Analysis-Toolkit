@@ -1,6 +1,8 @@
 # Git metadata and local development environments
-.git
+.git/
+.github/
 .gitignore
+.dockerignore
 .venv/
 venv/
 env/
@@ -32,24 +34,37 @@ build/
 dist/
 *.egg-info/
 node_modules/
+tests/
+test.py
+debug.txt
+demo.gif
+*.whl
+*.log
+logs/
 
-# Large local media and generated artifacts.
-# The static/ directory itself is copied so the web UI assets are included;
-# exclude common generated media/data subdirectories from the image build.
+# Databases and application history
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+.lectureseek-history/
+
+# Large local media and generated artifacts
 static/videos/
 static/uploads/
 static/transcripts/
 static/scenes/
 static/summaries/
 static/images/
+static/fullsize_images/
 static/thumbnails/
+static/detections/
+static/ocr_results/
 static/exports/
 static/temp/
 static/tmp/
+results/
 
-# Local model/checkpoint artifacts can be large. Keep slide-model.pt in the
-# image if it is required by project_paths.py; exclude other checkpoints.
+# Local model/checkpoint artifacts
 *.onnx
 *.safetensors
 *.ckpt
-# Do not add a blanket *.pt rule: the repository's slide-model.pt is used.

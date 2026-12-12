@@ -11,6 +11,7 @@ export function initChapterTools() {
     const actions = [
         ['enhanceChaptersBtn', 'chapters', 'enhance'],
         ['reviewDisruptionsBtn', 'chapters', 'review'],
+        ['undoAiSkipsBtn', 'chapters', 'undo_ai_skips'],
         ['confirmChapterTranslationBtn', 'chapters', 'translate'],
         ['translateSlideTitlesBtn', 'slides', 'translate'],
     ];
@@ -75,6 +76,12 @@ export function initChapterTools() {
             document.getElementById(id).disabled = busy || state.summaryGenerationInProgress
                 || !state.currentVideoId || !(kind === 'slides' ? state.videoScenes : state.videoChapters)?.length;
         }
+        const undoButton = document.getElementById('undoAiSkipsBtn');
+        if (undoButton) {
+            undoButton.disabled = busy || state.summaryGenerationInProgress
+                || !state.currentVideoId || !(state.videoChapters || []).some(chapter =>
+                    chapter.skipped_by_ai || (chapter.sections || []).some(section => section.skipped_by_ai));
+        }
         document.getElementById('translateChaptersBtn').disabled = busy || state.summaryGenerationInProgress
             || !state.currentVideoId || !state.videoChapters?.length;
     };
@@ -107,7 +114,8 @@ export function initChapterTools() {
             state.summaryGenerationInProgress = true;
             elements.generateSummaryBtn.disabled = true;
             refresh();
-            const runningLabel = operation === 'review' ? 'Checking and skipping non-core parts...'
+            const runningLabel = operation === 'undo_ai_skips' ? 'Undoing AI skips...'
+                : operation === 'review' ? 'Checking and skipping non-core parts...'
                 : operation === 'enhance' ? 'Reviewing topic boundaries...' : 'Translating saved text...';
             const stopElapsed = startProcessButton(button, runningLabel);
             try {
@@ -138,7 +146,8 @@ export function initChapterTools() {
                     }
                 }
                 showNotification(sameContext
-                    ? operation === 'review' ? 'AI review complete. High-confidence non-core parts were automatically skipped; see grey AI-skipped labels in Chapters.'
+                    ? operation === 'undo_ai_skips' ? 'AI playback skips were undone and saved. Chapter boundaries and text were kept.'
+                        : operation === 'review' ? 'AI review complete. High-confidence non-core parts were automatically skipped; see grey AI-skipped labels in Chapters.'
                         : operation === 'enhance' ? 'Chapters enhanced and saved.' : 'Translation saved. Timing and structure are unchanged.'
                     : 'Result saved for the video and content that were open when you started. Reload it to view the result.',
                 'success');

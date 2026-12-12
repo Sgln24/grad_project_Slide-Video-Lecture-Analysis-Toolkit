@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from ffmpeg_tools import media_executable
+from ffmpeg_tools import media_executable, select_media_with_audio
 
 CLOUD_TRANSCRIPTION_MODELS = {
     "gemini:gemini-3.8-flash": {
@@ -46,9 +46,11 @@ PROVIDER_KEY_NAMES = {
 # MP3 is about 5 MB. Gemini uses shorter parts to keep timestamps accurate and
 # the JSON response well below the output token limit.
 CHUNK_SECONDS = {"groq": 1200, "gemini": 600}
+OVERLAP_SECONDS = 2.0
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 # Whisper only reads the last 224 tokens of a prompt; about 800 characters.
 GROQ_PROMPT_CHARACTERS = 800
+GEMINI_PROMPT_CHARACTERS = 800
 RETRY_DELAYS_SECONDS = (15, 30, 60, 90)
 
 
@@ -87,6 +89,84 @@ def describe_cloud_method(model):
     return f"Groq API in {minutes}-minute parts"
 
 
+def _chunk_ranges(total, chunk_seconds, overlap_seconds=None):
+    if overlap_seconds is None:
+        overlap_seconds = OVERLAP_SECONDS
+    if chunk_seconds <= 0:
+        raise ValueError("chunk_seconds must be positive")
+    if overlap_seconds < 0 or overlap_seconds >= chunk_seconds:
+        raise ValueError("overlap_seconds must be non-negative and smaller than chunk_seconds")
+    ranges = []
+    start = 0.0
+    while start < total:
+        end = min(start + chunk_seconds, total)
+        ranges.append((start, end))
+        if end >= total:
+            break
+        start = end - overlap_seconds
+    return ranges
+
+
+def _normalized_token(token):
+    return re.sub(r"[^\w]+", "", token, flags=re.UNICODE).casefold()
+
+
+def _boundary_duplicate_count(previous_items, current_items, chunk_start, previous_end):
+    previous_overlap = [
+        item for item in previous_items
+        if item["start"] + item["duration"] > chunk_start and item["start"] < previous_end
+    ]
+    current_overlap = [
+        item for item in current_items
+        if item["start"] + item["duration"] > chunk_start and item["start"] < previous_end
+    ]
+    if not previous_overlap or not current_overlap:
+        return 0
+
+    previous_words = [
+        token for item in previous_overlap for token in item["text"].split()
+    ][-20:]
+    current_words = [
+        token for item in current_overlap for token in item["text"].split()
+    ][:20]
+    previous_normalized = [_normalized_token(token) for token in previous_words]
+    current_normalized = [_normalized_token(token) for token in current_words]
+    for count in range(min(len(previous_words), len(current_words)), 0, -1):
+        if previous_normalized[-count:] == current_normalized[:count]:
+            return count
+    return 0
+
+
+def _trim_duplicate_prefix(items, duplicate_count):
+    trimmed = []
+    remaining = duplicate_count
+    for item in items:
+        words = item["text"].split()
+        if remaining >= len(words):
+            remaining -= len(words)
+            continue
+        if remaining:
+            removed = remaining
+            remaining = 0
+            original_duration = item["duration"]
+            original_end = item["start"] + original_duration
+            words = words[removed:]
+            item["start"] = round(
+                item["start"] + original_duration * removed / (removed + len(words)),
+                3,
+            )
+            item["duration"] = round(max(0.0, original_end - item["start"]), 3)
+            if item.get("words"):
+                item["words"] = item["words"][removed:]
+                if item["words"]:
+                    item["start"] = item["words"][0]["start"]
+                    original_end = item["words"][-1]["end"]
+                    item["duration"] = round(max(0.0, original_end - item["start"]), 3)
+            item["text"] = " ".join(words)
+        trimmed.append(item)
+    return trimmed
+
+
 def _require_ffmpeg():
     media_executable("ffmpeg")
     media_executable("ffprobe")
@@ -106,14 +186,22 @@ def media_duration(path):
 
 def extract_audio_chunk(video_path, output_path, start, duration):
     _require_ffmpeg()
-    subprocess.run(
-        [
-            media_executable("ffmpeg"), "-y", "-hide_banner", "-loglevel", "error",
-            "-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", str(video_path),
-            "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", str(output_path),
-        ],
-        check=True,
-    )
+    command = [
+        media_executable("ffmpeg"), "-nostdin", "-y", "-hide_banner",
+        "-loglevel", "error", "-ss", f"{start:.3f}", "-t", f"{duration:.3f}",
+        "-i", str(video_path), "-map", "0:a:0", "-vn", "-ac", "1",
+        "-ar", "16000", "-b:a", "32k", str(output_path),
+    ]
+    try:
+        subprocess.run(command, capture_output=True, text=True, check=True)
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or error.stdout or "").strip()
+        raise RuntimeError(
+            "FFmpeg could not extract an audio part from the lecture"
+            + (f": {detail}" if detail else ".")
+        ) from error
+    if not Path(output_path).is_file() or Path(output_path).stat().st_size == 0:
+        raise RuntimeError("FFmpeg did not produce a decodable audio part.")
 
 
 def _is_retryable(error):
@@ -151,11 +239,21 @@ def _field(item, name, default=None):
     return getattr(item, name, default)
 
 
-def _transcribe_groq_chunk(audio_path, api_model, api_key, prompt=None, on_step=None):
+def _normalized_confidence(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) and 0 <= value <= 1 else None
+
+
+def _transcribe_groq_chunk(
+    audio_path, api_model, api_key, prompt=None, on_step=None, language=None
+):
     from openai import OpenAI
 
     client = OpenAI(api_key=api_key, base_url=GROQ_BASE_URL, max_retries=0)
     prompt_options = {"prompt": prompt[:GROQ_PROMPT_CHARACTERS]} if prompt else {}
+    language_options = {"language": language} if language else {}
 
     def call():
         with open(audio_path, "rb") as audio_file:
@@ -163,36 +261,70 @@ def _transcribe_groq_chunk(audio_path, api_model, api_key, prompt=None, on_step=
                 model=api_model,
                 file=audio_file,
                 response_format="verbose_json",
-                timestamp_granularities=["segment"],
+                timestamp_granularities=["segment", "word"],
                 temperature=0,
                 **prompt_options,
+                **language_options,
             )
 
     result = _with_retries(call, "Groq transcription", on_step)
     segments = []
+    detected_language = _field(result, "language", None)
     for segment in _field(result, "segments", None) or []:
         text = str(_field(segment, "text", "") or "").strip()
         if text:
-            segments.append({
+            item = {
                 "start": float(_field(segment, "start", 0) or 0),
                 "end": float(_field(segment, "end", 0) or 0),
                 "text": text,
-            })
+            }
+            confidence = _normalized_confidence(_field(segment, "confidence", None))
+            words = []
+            for word in _field(segment, "words", None) or []:
+                word_item = {
+                    "word": str(_field(word, "word", "") or ""),
+                    "start": float(_field(word, "start", 0) or 0),
+                    "end": float(_field(word, "end", 0) or 0),
+                }
+                probability = _normalized_confidence(
+                    _field(word, "probability", _field(word, "confidence", None))
+                )
+                if probability is not None:
+                    word_item["probability"] = probability
+                words.append(word_item)
+            if words:
+                item["words"] = words
+                if confidence is None:
+                    probabilities = [
+                        word["probability"] for word in words if "probability" in word
+                    ]
+                    if probabilities:
+                        confidence = sum(probabilities) / len(probabilities)
+            if confidence is not None:
+                item["confidence"] = confidence
+            segment_language = (
+                language or _field(segment, "language", None) or detected_language
+            )
+            if segment_language:
+                item["language"] = str(segment_language)
+            segments.append(item)
     return segments
 
 
 GEMINI_PROMPT = (
     "Transcribe the speech in this audio clip verbatim, in the language that is "
     "spoken. Do not translate, summarize, correct or omit anything. Return JSON "
-    'only, in the form {"segments": [{"start": 0.0, "end": 4.2, "text": "..."}]}. '
+    'only, in the form {"language": "<detected-language-code>", "segments": '
+    '[{"start": 0.0, "end": 4.2, "text": "..."}]}. '
     "start and end are seconds from the beginning of this clip. Each segment is "
     "one sentence or phrase of at most 15 seconds, in chronological order. "
-    'If there is no speech, return {"segments": []}.'
+    'If there is no speech, return {"language": "<detected-language-code>", "segments": []}.'
 )
 
 GEMINI_TRANSCRIPT_SCHEMA = {
     "type": "object",
     "properties": {
+        "language": {"type": "string"},
         "segments": {
             "type": "array",
             "items": {
@@ -222,13 +354,14 @@ def _parse_seconds(value):
     return float(text or 0)
 
 
-def parse_gemini_segments(response_text, clip_duration):
+def parse_gemini_segments(response_text, clip_duration, language=None):
     text = (response_text or "").strip()
     fenced = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
     if fenced:
         text = fenced.group(1).strip()
     data = json.loads(text)
     items = data.get("segments", []) if isinstance(data, dict) else data
+    response_language = data.get("language") if isinstance(data, dict) else None
     segments = []
     previous_start = 0.0
     for item in items or []:
@@ -244,13 +377,26 @@ def parse_gemini_segments(response_text, clip_duration):
             continue
         start = min(max(start, previous_start), clip_duration)
         end = min(max(end, start), clip_duration)
-        segments.append({"start": start, "end": end, "text": content})
+        segment = {"start": start, "end": end, "text": content}
+        confidence = _normalized_confidence(item.get("confidence"))
+        if confidence is not None:
+            segment["confidence"] = confidence
+        if "words" in item:
+            segment["words"] = [
+                dict(word) if isinstance(word, dict) else word
+                for word in item["words"]
+            ]
+        if "language" in item:
+            segment["language"] = item["language"]
+        if response_language or language:
+            segment["language"] = language or segment.get("language") or response_language
+        segments.append(segment)
         previous_start = start
     return segments
 
 
 def _transcribe_gemini_chunk(
-    audio_path, api_model, api_key, clip_duration, prompt=None, on_step=None
+    audio_path, api_model, api_key, clip_duration, prompt=None, on_step=None, language=None
 ):
     from google import genai
     from google.genai import types
@@ -258,6 +404,13 @@ def _transcribe_gemini_chunk(
     client = genai.Client(api_key=api_key)
     audio_bytes = Path(audio_path).read_bytes()
     instructions = GEMINI_PROMPT
+    language = str(language or "").strip()
+    if language:
+        instructions += (
+            f"\nThe selected spoken-language code is {language}. Transcribe in that "
+            "language; do not translate speech into another language."
+        )
+    prompt = str(prompt or "").strip()[:GEMINI_PROMPT_CHARACTERS]
     if prompt:
         instructions += (
             "\nContext and spelling guidance from the user (use it to recognize names "
@@ -281,7 +434,7 @@ def _transcribe_gemini_chunk(
     for attempt in range(2):
         response = _with_retries(call, "Gemini transcription", on_step)
         try:
-            return parse_gemini_segments(response.text, clip_duration)
+            return parse_gemini_segments(response.text, clip_duration, language=language)
         except (json.JSONDecodeError, TypeError, AttributeError) as error:
             if attempt == 1:
                 raise RuntimeError(
@@ -293,7 +446,7 @@ def _transcribe_gemini_chunk(
                 on_step(message)
 
 
-def transcribe_audio_cloud(video_path, model, prompt=None, on_step=None):
+def transcribe_audio_cloud(video_path, model, prompt=None, on_step=None, language=None):
     """Yield (transcript items, progress percent) for each transcribed part."""
     if model not in CLOUD_TRANSCRIPTION_MODELS:
         raise ValueError(f"Unsupported online transcription model: {model}")
@@ -308,12 +461,14 @@ def transcribe_audio_cloud(video_path, model, prompt=None, on_step=None):
             f"{config['label']} requires {key_name} in the server environment. "
             "Add it and restart the server."
         )
-    step("Reading the video's duration")
-    total = media_duration(video_path)
+    audio_source = select_media_with_audio(video_path)
+    step("Reading the audio source's duration")
+    total = media_duration(audio_source)
     if total <= 0:
         raise RuntimeError("Could not read the video's duration for online transcription.")
     chunk_seconds = CHUNK_SECONDS[provider]
-    part_count = max(1, math.ceil(total / chunk_seconds))
+    chunks = _chunk_ranges(total, chunk_seconds)
+    part_count = len(chunks)
     print(f"Online transcription: {config['label']}, {total:.0f}s in {chunk_seconds}s parts")
     step(
         f"Video has {total / 60:.1f} min of audio; sending {part_count} "
@@ -321,15 +476,15 @@ def transcribe_audio_cloud(video_path, model, prompt=None, on_step=None):
     )
 
     with tempfile.TemporaryDirectory(prefix="cloud_transcribe_") as directory:
-        start = 0.0
-        index = 0
-        while start < total:
-            duration = min(chunk_seconds, total - start)
+        accumulated = []
+        previous_end = None
+        for index, (start, end) in enumerate(chunks):
+            duration = end - start
             audio_path = Path(directory) / f"part_{index}.mp3"
             label = f"Part {index + 1}/{part_count}"
             step(f"{label}: extracting audio with ffmpeg")
             started = time.monotonic()
-            extract_audio_chunk(video_path, audio_path, start, duration)
+            extract_audio_chunk(audio_source, audio_path, start, duration)
             size_mb = audio_path.stat().st_size / 1_000_000 if audio_path.exists() else 0
             step(
                 f"{label}: audio extracted in {time.monotonic() - started:.0f}s "
@@ -337,26 +492,48 @@ def transcribe_audio_cloud(video_path, model, prompt=None, on_step=None):
             )
             started = time.monotonic()
             if provider == "groq":
+                options = {"language": language} if language else {}
                 segments = _transcribe_groq_chunk(
-                    audio_path, config["api_model"], api_key, prompt, on_step=step
+                    audio_path, config["api_model"], api_key, prompt, on_step=step, **options
                 )
             else:
+                options = {"language": language} if language else {}
                 segments = _transcribe_gemini_chunk(
-                    audio_path, config["api_model"], api_key, duration, prompt, on_step=step
+                    audio_path, config["api_model"], api_key, duration, prompt,
+                    on_step=step, **options
                 )
             step(
                 f"{label}: {provider_name} returned {len(segments)} segments "
                 f"in {time.monotonic() - started:.0f}s"
             )
-            items = [
-                {
+            items = []
+            for segment in segments:
+                item = {
                     "text": segment["text"],
                     "start": round(start + segment["start"], 3),
                     "duration": round(max(0.0, segment["end"] - segment["start"]), 3),
                 }
-                for segment in segments
-            ]
+                if "confidence" in segment:
+                    item["confidence"] = segment["confidence"]
+                if segment.get("words"):
+                    item["words"] = [
+                        {
+                            **word,
+                            "start": round(start + float(word["start"]), 3),
+                            "end": round(start + float(word["end"]), 3),
+                        }
+                        for word in segment["words"]
+                    ]
+                if "language" in segment:
+                    item["language"] = segment["language"]
+                items.append(item)
+
+            if previous_end is not None:
+                duplicate_count = _boundary_duplicate_count(
+                    accumulated, items, start, previous_end
+                )
+                items = _trim_duplicate_prefix(items, duplicate_count)
             audio_path.unlink(missing_ok=True)
-            start += duration
-            index += 1
-            yield items, min(100.0, start / total * 100)
+            accumulated.extend(items)
+            previous_end = end
+            yield items, min(100.0, end / total * 100)

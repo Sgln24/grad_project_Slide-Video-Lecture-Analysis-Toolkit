@@ -40,6 +40,7 @@ import { initSecondJumps, initPlaybackSpeed } from './video.js';
 import { initFrameScreenshot } from './slide-downloads.js';
 import { initTranscriptReady } from './transcript-ready.js';
 import { initResourceLinks } from './resource-links.js';
+import { initTranscriptionGlossary, loadTranscriptionGlossary, prepareTranscriptionGlossary } from './transcription-glossary.js';
 
 // Global state
 export const state = {
@@ -332,6 +333,7 @@ async function loadExportSuggestions() {
 // Initialize the application
 function initApp() {
     initChapterGenerationOptions();
+    initTranscriptionGlossary();
     initContextualHelp();
     initSavedChapters();
     initSlideHistory();
@@ -577,7 +579,14 @@ function initApp() {
     initChapterProjects();
     document.addEventListener('chaptersUpdated', () => void refreshSavedExports());
     bind(document.getElementById('refreshSavedExportsBtn'), 'click', refreshSavedExports);
-    bind(elements.regenerateTranscriptBtn, 'click', () => regenerateTranscript());
+    bind(elements.regenerateTranscriptBtn, 'click', async () => {
+        try {
+            await prepareTranscriptionGlossary(state.currentVideoId);
+            await regenerateTranscript();
+        } catch (error) {
+            showError(`Could not save glossary edits: ${error.message}`);
+        }
+    });
     bind(document.getElementById('identifySpeakersBtn'), 'click', () => regenerateTranscript({speakersOnly: true}));
     bind(elements.uploadTranscriptBtn, 'click', () => void uploadTranscriptFile().catch((error) => showError(error.message)));
     bind(elements.translateTranscriptBtn, 'click', () => void translateTranscript().catch((error) => showError(error.message)));
@@ -595,6 +604,8 @@ function initApp() {
         if (!elements.transcriptOptionsDialog.open) {
             openOptionsDialog(elements.transcriptOptionsDialog);
             void updateTranslationModelStatus();
+            void loadTranscriptionGlossary(state.currentVideoId)
+                .catch(error => showError(`Could not load automatic term suggestions: ${error.message}`));
         }
     });
     bind(elements.translationModel, 'change', () => {

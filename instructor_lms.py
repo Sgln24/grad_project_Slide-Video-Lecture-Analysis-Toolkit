@@ -54,6 +54,19 @@ def _connect():
     return connection
 
 
+def course_ids_for_video(video_id):
+    if not isinstance(video_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", video_id):
+        raise ValueError("Invalid video ID.")
+    if not DB_PATH.is_file():
+        return []
+    with _connect() as db:
+        rows = db.execute(
+            "SELECT DISTINCT course_id FROM lectures WHERE video_id=? ORDER BY course_id",
+            (video_id,),
+        ).fetchall()
+    return [row["course_id"] for row in rows]
+
+
 def init_db():
     upgrade_database(DB_PATH)
     with _connect() as db:

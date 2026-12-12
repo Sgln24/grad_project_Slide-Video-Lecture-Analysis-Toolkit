@@ -3,6 +3,7 @@ import os
 import asyncio
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 from time import monotonic
@@ -49,6 +50,54 @@ def media_executable(name):
     raise RuntimeError(
         f"Install FFmpeg (including {name}) and restart the server, "
         f"or set {name.upper()}_BINARY to its executable path."
+    )
+
+
+def has_audio_stream(path):
+    """Return whether a media file contains a decodable audio-stream declaration."""
+    result = subprocess.run(
+        [
+            media_executable("ffprobe"), "-v", "error",
+            "-select_streams", "a:0", "-show_entries", "stream=index",
+            "-of", "csv=p=0", str(path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def select_media_with_audio(path):
+    """Prefer the merged media, then a sibling audio stream left by yt-dlp."""
+    selected = Path(path)
+    if selected.is_file() and has_audio_stream(selected):
+        return str(selected)
+
+    base_id = selected.name.split(".", 1)[0]
+    candidates = sorted(
+        selected.parent.glob(f"{base_id}.*"),
+        key=lambda candidate: (
+            candidate.suffix.lower() not in {".mp4", ".mkv", ".mov", ".webm"},
+            candidate.name != f"{base_id}.mp4",
+            candidate.name,
+        ),
+    )
+    for candidate in candidates:
+        if candidate == selected:
+            continue
+        if candidate.is_file() and has_audio_stream(candidate):
+            return str(candidate)
+
+    # The canonical merged download remains the compatibility path for uploaded
+    # or externally provided MP4 files when ffprobe cannot inspect a partial test
+    # fixture. Actual decoding still validates it and reports the concrete error.
+    if selected.is_file() and selected.name == f"{base_id}.mp4":
+        return str(selected)
+
+    raise RuntimeError(
+        f"No audio track is available for {base_id}. "
+        "The saved file appears to be a video-only or incomplete download. "
+        "Re-download the lecture before generating a transcript."
     )
 
 

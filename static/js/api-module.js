@@ -160,11 +160,10 @@ export async function regenerateTranscript(options = {}) {
     state.currentVideoId = videoId;
     const originalTranscript = state.currentTranscript.map((item) => ({ ...item }));
 
-    const diarization = speakersOnly || elements.transcriptDiarization?.checked || false;
-    const speakerMode = document.getElementById('speakerMode')?.value || 'fast';
+    const diarization = speakersOnly;
+    const speakerMode = 'fast';
     const model = elements.transcriptModel?.value || '';
     if (model) sessionStorage.setItem('transcriptModelSessionV1', model);
-    const prompt = elements.transcriptPrompt?.value.trim() || '';
     const idleLabel = button?.textContent;
     if (button) {
         button.disabled = true;
@@ -191,7 +190,6 @@ export async function regenerateTranscript(options = {}) {
             body: JSON.stringify({
                 diarization,
                 model,
-                prompt,
                 force: true,
                 speakers_only: speakersOnly,
                 speaker_mode: speakerMode,
@@ -428,9 +426,14 @@ export function showTranscriptSourceInfo(source, metadata) {
     if (source === 'whisper') {
         if (metadata?.model) {
             const parts = [describeTranscriptionModel(metadata.model)];
+            if (metadata.provider) parts.push(`ASR: ${metadata.provider}`);
             if (metadata.device === 'cuda') parts.push('GPU');
             else if (metadata.device === 'cpu') parts.push('CPU');
             if (metadata.transcription_method) parts.push(metadata.transcription_method);
+            if (metadata.language) parts.push(`spoken language ${metadata.language.toUpperCase()}`);
+            if (metadata.timing_precision) {
+                parts.push(`${metadata.timing_precision}-level timestamps`);
+            }
             parts.push(
                 metadata.diarization
                     ? `speakers identified${metadata.speaker_mode === 'fast' ? ' (fast mode)' : ''}`
@@ -444,6 +447,7 @@ export function showTranscriptSourceInfo(source, metadata) {
         } else {
             text = 'Transcript: Whisper (generation options were not recorded for this transcript)';
         }
+
     } else if (source === 'youtube') {
         text = 'Transcript: YouTube captions';
     } else if (source === 'uploaded') {
@@ -707,15 +711,6 @@ export async function updateTranslationModelStatus() {
         const response = await fetch('/runtime_status');
         const data = await readJsonResponse(response, 'Runtime status');
         applyTranscriptionModelStatus(data);
-        if (elements.speakerDiarizationTokenStatus) {
-            const hasToken = Boolean(data.huggingface_token_configured);
-            elements.speakerDiarizationTokenStatus.textContent = hasToken
-                ? 'Speakers are identified with pyannote after transcription.'
-                : 'No Hugging Face token detected.';
-            if (elements.speakerDiarizationSetup) {
-                elements.speakerDiarizationSetup.hidden = hasToken;
-            }
-        }
         const hasTranslationModel = Boolean(
             data.translation_default_provider && data.translation_default_model
         );
@@ -787,8 +782,31 @@ export function renderSpeakerNames(names = {}) {
         title.textContent = 'Speaker names';
         panel.appendChild(title);
         const updatedNames = { ...names };
-        speakers.forEach((speaker) => {
-            const row = document.createElement('label');
+        const speakerIds = [...speakers];
+        const applySpeakerUpdate = async (body, videoId, transcript) => {
+            const response = await fetch(`/speaker_names/${encodeURIComponent(videoId)}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            });
+            const data = await readJsonResponse(response, 'Saving speaker labels');
+            if (state.currentVideoId !== videoId || state.currentTranscript !== transcript) return;
+            const speakerMap = data.speaker_map || {};
+            const mapped = transcript.map((item) => {
+                const speaker = speakerMap[item.speaker] || item.speaker;
+                return {
+                    ...item,
+                    speaker,
+                    speaker_name: speaker ? (data.speaker_names[speaker] || speaker.replace(/_/g, ' ')) : undefined,
+                };
+            });
+            showNotification('Speaker labels saved and propagated.', 'success');
+            loadTranscript(mapped);
+            renderSpeakerNames(data.speaker_names || {});
+            void refreshTranscriptVersions();
+        };
+        speakerIds.forEach((speaker) => {
+            const row = document.createElement('div');
             row.className = 'speaker-name-row';
             const label = document.createElement('span');
             label.textContent = speaker;
@@ -802,22 +820,46 @@ export function renderSpeakerNames(names = {}) {
                 input.disabled = true;
                 try {
                     updatedNames[speaker] = input.value.trim() || speaker;
-                    const response = await fetch(`/speaker_names/${encodeURIComponent(videoId)}`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ names: updatedNames })
-                    });
-                    const data = await readJsonResponse(response, 'Saving speaker names');
-                    if (state.currentVideoId !== videoId || state.currentTranscript !== transcript) return;
-                    showNotification('Speaker name saved.', 'success');
-                    loadTranscript(state.currentTranscript.map((item) => ({ ...item, speaker_name: data.speaker_names[item.speaker] || item.speaker })));
+                    await applySpeakerUpdate({ names: updatedNames }, videoId, transcript);
                 } catch (error) {
-                    showError(`Could not save speaker name: ${error.message}`);
+                    showError(`Could not save speaker label: ${error.message}`);
                 } finally {
                     input.disabled = false;
                 }
             });
             row.appendChild(input);
+            if (speakerIds.length > 1) {
+                const target = document.createElement('select');
+                target.setAttribute('aria-label', `Merge ${speaker} into`);
+                speakerIds.filter(id => id !== speaker).forEach(id => {
+                    const option = document.createElement('option');
+                    option.value = id;
+                    option.textContent = names[id] || id.replace(/_/g, ' ');
+                    target.appendChild(option);
+                });
+                const mergeButton = document.createElement('button');
+                mergeButton.type = 'button';
+                mergeButton.className = 'btn btn-secondary btn-action';
+                mergeButton.textContent = 'Merge';
+                mergeButton.addEventListener('click', async (event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const videoId = state.currentVideoId;
+                    const transcript = state.currentTranscript;
+                    mergeButton.disabled = true;
+                    try {
+                        await applySpeakerUpdate({
+                            names: updatedNames,
+                            merge: {source: speaker, target: target.value},
+                        }, videoId, transcript);
+                    } catch (error) {
+                        showError(`Could not merge speaker labels: ${error.message}`);
+                    } finally {
+                        mergeButton.disabled = false;
+                    }
+                });
+                row.append(target, mergeButton);
+            }
             panel.appendChild(row);
         });
     }
@@ -1323,12 +1365,10 @@ export async function processVideoUpload(file) {
         elements.loadingIndicator.querySelector('p').textContent =
             'Video ready. Scene detection is separate and must be started manually.';
         
-        // Check if we have an existing transcript in the response
-        console.log("check transcript", data.transcript)
-        if (data.transcript) {
-            console.log('Using existing transcript');
+        const hasTranscript = Array.isArray(data.transcript) && data.transcript.length > 0;
+        if (hasTranscript) {
             state.currentTranscript = data.transcript;
-            state.currentTranscriptSource = data.has_whisper_transcript ? 'whisper' : 'youtube';
+            applyActiveTranscriptSource(data, data.video_id);
             
             // Update transcript display
             loadTranscript(data.transcript);
@@ -1349,7 +1389,26 @@ export async function processVideoUpload(file) {
             }
         }
         // If transcript is being generated, show progress
-        else if (data.transcript_in_progress) {
+        else {
+            if (!data.transcript_in_progress) {
+                const startResponse = await fetch(
+                    `/generate_whisper_transcript/${encodeURIComponent(data.video_id)}`,
+                    {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({}),
+                    },
+                );
+                const startData = await readJsonResponse(
+                    startResponse,
+                    'Starting transcript generation',
+                );
+                if (!startResponse.ok || startData.success === false) {
+                    throw new Error(
+                        startData.error || startData.detail || 'Could not start transcript generation.',
+                    );
+                }
+            }
             const transcriptStartedAt = Date.now();
             // Show a message in the transcript container
             renderWhisperProgress({ status: 'queued', progress: 0 }, transcriptStartedAt);
@@ -1424,14 +1483,6 @@ export async function processVideoUpload(file) {
             whisperCheckInterval = setInterval(checkWhisperTranscript, 5000);
             void checkWhisperTranscript();
         }
-        // No transcript available and not being generated
-        else {
-            elements.transcriptContainer.innerHTML = '<p>No transcript available for this video.</p>';
-            elements.generateSummaryBtn.disabled = true;
-            elements.loadingIndicator.querySelector('p').textContent =
-                'Video ready. No transcript is available.';
-        }
-        
         elements.scenesContainer.innerHTML = '<p>Click "Detect Slides" to analyze this video.</p>';
 
     } catch (error) {
@@ -1624,7 +1675,7 @@ export async function loadUploadedVideo(videoId, mediaExportId = null) {
             elements.scenesContainer.innerHTML = '<p>Click "Detect Slides" to analyze this video.</p>';
         }
 
-        if (data.transcript) {
+        if (Array.isArray(data.transcript) && data.transcript.length > 0) {
             state.currentTranscript = data.transcript;
             const summaryUrl = applyActiveTranscriptSource(data, data.video_id);
             loadTranscript(data.transcript);

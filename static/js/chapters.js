@@ -14,6 +14,7 @@ import { deleteSavedExport } from './library.js';
 import { contentLanguage, setContentLanguage } from './content-languages.js';
 import { splitTimestamps } from './custom-clip-range.js';
 import { arrangeSectionRows } from './clip-arrangement.js';
+import { transcriptForAnalysis } from './transcript.js';
 
 let chapterMarkerGeneration = 0;
 let summaryStatusTimer = null;
@@ -90,12 +91,26 @@ function outlineControl(label, detail, insertion = false) {
     return button;
 }
 
-function aiSkippedBadge() {
+function aiSkippedBadge(reason = '') {
     const badge = document.createElement('span');
     badge.className = 'ai-skipped-badge';
     badge.textContent = 'AI skipped';
-    badge.title = 'Automatically skipped during playback by AI; edit the row to change this.';
+    badge.title = reason
+        ? `AI skipped this part: ${reason}`
+        : 'Automatically skipped during playback by AI; edit the row or use Undo AI skips.';
     return badge;
+}
+
+function aiSkipExplanation(reason) {
+    if (!reason) return null;
+    const details = document.createElement('details');
+    details.className = 'ai-skip-explanation';
+    const summary = document.createElement('summary');
+    summary.textContent = 'Why AI skipped';
+    const explanation = document.createElement('p');
+    explanation.textContent = reason;
+    details.append(summary, explanation);
+    return details;
 }
 
 export function clearChapterMarkers() {
@@ -504,7 +519,7 @@ export async function generateChapters() {
         showError('');
         const requestVideoId = state.currentVideoId;
         const requestLanguage = state.currentTranslationLanguage || '';
-        const requestTranscript = state.currentTranscript;
+        const requestTranscript = transcriptForAnalysis() || state.currentTranscript;
         const requestSource = state.currentTranscriptSource === 'uploaded' ? 'uploaded'
             : state.currentTranscriptSource === 'youtube' ? 'youtube' : 'whisper';
         const requestVersionId = state.currentTranscriptVersionId || '';
@@ -833,7 +848,7 @@ export function updateChapters(chapters, {editing = false, preserveExpansion = f
         div.appendChild(timestamp);
         div.appendChild(number);
         div.appendChild(title);
-        if (chapter.skipped_by_ai) div.appendChild(aiSkippedBadge());
+        if (chapter.skipped_by_ai) div.appendChild(aiSkippedBadge(chapter.flag_reason));
         div.appendChild(createChapterProjectButton(chapter, index, chapters));
         div.appendChild(createChapterDownloadButton(chapter, index, chapters));
         if (!editing) div.appendChild(createClipSelection(chapter, index, chapters));
@@ -849,6 +864,7 @@ export function updateChapters(chapters, {editing = false, preserveExpansion = f
             disclosure.append(toggle, summary);
             div.appendChild(disclosure);
         }
+        if (chapter.skipped_by_ai) div.appendChild(aiSkipExplanation(chapter.flag_reason));
         bindChapterSeek(div, timestampSeconds(chapter.timestamp), `Play chapter ${index + 1}: ${chapter.title}`);
         chaptersContainer.appendChild(div);
         if (Array.isArray(chapter.sections) && chapter.sections.length) {
@@ -1169,15 +1185,18 @@ function renderChapterSections(sections, chapterIndex, chapters, editing = false
         title.textContent = section.title;
         item.appendChild(timestamp);
         item.appendChild(title);
-        if (section.skipped_by_ai || chapters[chapterIndex].skipped_by_ai) item.appendChild(aiSkippedBadge());
+        const skippedByAi = Boolean(section.skipped_by_ai || chapters[chapterIndex].skipped_by_ai);
+        const skipReason = section.skipped_by_ai ? section.flag_reason : chapters[chapterIndex].flag_reason;
+        if (skippedByAi) item.appendChild(aiSkippedBadge(skipReason));
         item.appendChild(createChapterProjectButton(section, chapterIndex, chapters, sectionIndex));
         item.appendChild(createChapterDownloadButton(section, chapterIndex, chapters, sectionIndex));
         if (!editing) item.appendChild(createClipSelection(section, chapterIndex, chapters, sectionIndex));
         if (!editing) item.appendChild(outlineControl('Edit section',
             {action: 'update', chapter: chapterIndex, section: sectionIndex}));
-        item.title = [section.skipped_by_ai || chapters[chapterIndex].skipped_by_ai
-            ? 'Automatically skipped during playback by AI' : section.skipped ? 'Skipped during playback' : '', section.flagged
+        item.title = [skippedByAi ? `Automatically skipped by AI: ${skipReason || 'No explanation supplied'}`
+            : section.skipped ? 'Skipped during playback' : '', section.flagged
             ? `Review suggested: ${section.flag_reason || 'Check this part'}` : '', section.point || ''].filter(Boolean).join('\n');
+        if (skippedByAi) item.appendChild(aiSkipExplanation(skipReason));
         bindChapterSeek(item, timestampSeconds(section.timestamp), `Play section: ${section.title}`);
         list.appendChild(item);
         if (!editing) list.appendChild(outlineControl('Add section or start new chapter here', {action: 'insert_boundary',

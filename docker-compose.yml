@@ -16,6 +16,11 @@ services:
       # Keep the app entrypoint and templates in sync without rebuilding the image.
       - ./main.py:/app/main.py
       - ./instructor_lms.py:/app/instructor_lms.py
+      - ./processors:/app/processors
+      - ./transcribe.py:/app/transcribe.py
+      - ./cloud_transcribe.py:/app/cloud_transcribe.py
+      - ./content_edits.py:/app/content_edits.py
+      - ./embeddings.py:/app/embeddings.py
       - ./schemas.py:/app/schemas.py
       - ./routers:/app/routers
       - ./services:/app/services

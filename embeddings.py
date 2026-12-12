@@ -15,6 +15,7 @@ except ImportError:  # pragma: no cover - optional dependency for local embeddin
     faiss = None
 
 from project_paths import TRANSCRIPTS_DIR, SCENES_DIR
+from processors.transcript_processor import clean_transcript_segments
 
 # Global variables
 model = None
@@ -145,7 +146,9 @@ def build_transcript_ocr_relationships(video_id: str) -> Dict:
         return {"success": False, "error": "No scene data available"}
     
     # Extract sentences and OCR text
-    transcript_sentences = extract_sentences_from_transcript(transcript)
+    transcript_sentences = extract_sentences_from_transcript(
+        clean_transcript_segments(transcript)
+    )
     ocr_texts = extract_text_from_ocr(scenes)
     
     # If no OCR text found, return early

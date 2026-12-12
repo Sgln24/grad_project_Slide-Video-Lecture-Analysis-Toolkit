@@ -1,12 +1,36 @@
 import json
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import tutor
 
 
 class TutorBehaviorTests(unittest.TestCase):
+    def test_retrieval_prefers_valid_code_switch_cache_without_changing_raw(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw = [{"text": "يعني جريديانت ديسنت", "start": 12, "duration": 2}]
+            cleaned = [{"text": "gradient descent", "start": 12, "duration": 2}]
+            raw_path = root / "lecture_whisper.json"
+            raw_path.write_text(json.dumps(raw), encoding="utf-8")
+            cache_path = root / "lecture_whisper_code_switch_normalized.json"
+            cache_path.write_text(json.dumps({
+                "source_fingerprint": tutor.content_hash(raw),
+                "transcript": cleaned,
+            }), encoding="utf-8")
+            with patch.object(tutor, "TRANSCRIPTS_DIR", root), \
+                    patch.object(
+                        tutor, "get_active_source",
+                        return_value={"kind": "transcript", "source": "whisper"},
+                    ):
+                segments = tutor.load_transcript_segments("lecture")
+                self.assertEqual(json.loads(raw_path.read_text(encoding="utf-8")), raw)
+
+        self.assertEqual(segments[0]["text"], "gradient descent")
+
     def test_retrieve_relevant_segments_returns_timestamps_and_sources(self):
         segments = [
             {

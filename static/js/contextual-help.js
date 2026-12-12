@@ -45,7 +45,7 @@ export function initContextualHelp(root = document) {
     );
     for (const text of candidates) {
         if (text.closest('details.ui-disclosure, details.contextual-help, [role="status"], [role="alert"]')
-            || text.matches('.progress-elapsed, #translationModelStatus, #speakerDiarizationTokenStatus')) continue;
+            || text.matches('.progress-elapsed, #translationModelStatus')) continue;
         const disclosure = document.createElement('details');
         disclosure.className = 'contextual-help';
         if (text.dataset.helpFor) disclosure.dataset.helpFor = text.dataset.helpFor;

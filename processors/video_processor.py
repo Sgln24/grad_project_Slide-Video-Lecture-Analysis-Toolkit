@@ -14,8 +14,19 @@ class VideoProcessor:
 
     def get_video_path(self, video_id: str) -> str:
         """Get the path of a video file by its ID."""
-        video_files = glob.glob(f"{self.video_dir}/{video_id}.*")
-        return video_files[0] if video_files else None
+        video_files = [
+            Path(path) for path in glob.glob(f"{self.video_dir}/{video_id}.*")
+            if Path(path).is_file()
+        ]
+        if not video_files:
+            return None
+        video_files.sort(key=lambda path: (
+            path.name != f"{video_id}.mp4",
+            path.suffix.lower() not in {".mp4", ".mkv", ".mov", ".webm"},
+            ".f" in path.name,
+            path.name,
+        ))
+        return str(video_files[0])
 
     async def handle_existing_video(self, video_hash: str, video_path: str, background_tasks):
         """Handle processing for an existing video."""
@@ -68,7 +79,7 @@ class VideoProcessor:
         
         # Load existing transcript if available (the active translation/upload, if any)
         transcript_to_use = None
-        if has_whisper_transcript:
+        if Path(active_transcript_path).is_file():
             try:
                 with open(active_transcript_path, 'r', encoding='utf-8') as f:
                     transcript_to_use = json.load(f)
