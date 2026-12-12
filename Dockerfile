@@ -26,9 +26,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Install Python dependencies separately to improve Docker layer caching.
 COPY requirements.txt ./requirements.txt
 RUN python -m pip install --upgrade pip \
-    && python -m pip install \
-        --index-url https://download.pytorch.org/whl/cpu \
-        torch torchvision \
     && python -m pip install -r requirements.txt
 
 # Copy the application source and browser assets.
